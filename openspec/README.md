@@ -17,5 +17,6 @@ Active changes:
 - [import-tt-onix-retention-eval](changes/import-tt-onix-retention-eval/proposal.md): Import `OnixResearch/tt-onix`'s portable six-passage full-vocabulary retention evaluator (`retention.py`, frozen fixtures, standalone CLI, and Nix package).
 - [import-tt-onix-http-batch-group](changes/import-tt-onix-http-batch-group/proposal.md): Import `OnixResearch/tt-onix`'s portable HTTP barrier batch-group driver and frozen three-worker subagent review workload.
 - [activation-injection-sae-controls](changes/activation-injection-sae-controls/proposal.md): Add default-off activation-injection anomaly detection sweep, SAE refusal/boilerplate vs. truthfulness disentanglement controls, and non-circularity trade-off guards to the intervention replay harness (`#96`, extending `#45`, `#77`, `#94`).
+- [rsi-lab-modular-routing-and-latent-codec](changes/rsi-lab-modular-routing-and-latent-codec/proposal.md): Add default-off (`--enable-experiment`) prompt-locked `E = 3` modular check-gated escalation serving (`src/modular_check_routing.rs`) and Layer-0 `256 B` noise-projected soft-embedding codec (`src/latent_soft_codec.rs`) upstreamed from `OnixResearch/rsi-lab` Waves Y6-v2/Y6-v3/Y7 and Z4/Z5/Z8.
 
 Task checkboxes are updated only after the corresponding implementation and validation have been observed.

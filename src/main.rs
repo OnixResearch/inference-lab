@@ -16,15 +16,15 @@ use inference_lab::{
     expert_placement, flash_topk, ggml_ops, graphical_sampling, harness_lora_compare,
     hetero_rollout, hnet_byte_modeling, hypertune_kv_adapters, inkling_mini_serve,
     inkling_residuals, intervention_replay, k2_uno_mova, kernel_opt, knowledgator_sys1_extract,
-    kv_compression, kv_routing, latent_feedback, learned_compiler, lfm3_d1_decision, lifecycle,
-    ling_fp8kv_alloc_cap, link_sparse_attention, linquant_recurrent, loop_kv_compression, macaq_r,
-    maya_ik2_serve, mimo_hysparse2_kv, mit_qda_quant, mla_comparison, moe_spec_roofline,
-    mtp_decoder, native_recurrent_bench, nemotron_spark, nvfp4_mxfp8, nvme_coalescing,
-    parasite_feature_control, pdl_breakable_graphs, perseus_mpk_rdma, phoenix_nano, power,
-    proof_completion, qsa_state_coherence, quark_eval, qwen35_neuron_steering, qwen38_longbook_gdn,
-    qwen38_qsa, qwen38_quant, related_work, rsi_bench, rwkv_ggml, rwkv_leaf, saber_dflash2_power,
-    seed, serving_bench, serving_hill_climb, silicon_codesign_audit, simplehc_mhc,
-    spark_copydrafter, spark_engines, spark_kv_checkpoint, spark_rdma_tp, sparse_moe,
+    kv_compression, kv_routing, latent_feedback, latent_soft_codec, learned_compiler,
+    lfm3_d1_decision, lifecycle, ling_fp8kv_alloc_cap, link_sparse_attention, linquant_recurrent,
+    loop_kv_compression, macaq_r, maya_ik2_serve, mimo_hysparse2_kv, mit_qda_quant, mla_comparison,
+    modular_check_routing, moe_spec_roofline, mtp_decoder, native_recurrent_bench, nemotron_spark,
+    nvfp4_mxfp8, nvme_coalescing, parasite_feature_control, pdl_breakable_graphs, perseus_mpk_rdma,
+    phoenix_nano, power, proof_completion, qsa_state_coherence, quark_eval, qwen35_neuron_steering,
+    qwen38_longbook_gdn, qwen38_qsa, qwen38_quant, related_work, rsi_bench, rwkv_ggml, rwkv_leaf,
+    saber_dflash2_power, seed, serving_bench, serving_hill_climb, silicon_codesign_audit,
+    simplehc_mhc, spark_copydrafter, spark_engines, spark_kv_checkpoint, spark_rdma_tp, sparse_moe,
     split_m2_p150, stage, structured_read, tensorlean_kernel_verify, tiered_eval,
     tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
     unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion,
@@ -160,8 +160,13 @@ Batch 9 commands (#85-#95):
 Issue #96 commands:
   activation-injection-controls Issue #96 Default-off concept-injection anomaly sweep, SAE refusal/truthfulness controls & non-circularity guard (#45, #77, #94)
 
+Default-off RSI-Lab upstream commands (require `--enable-experiment`):
+  modular-check-routing   Prompt-locked E=3 modular routing, 0.0 birth drift & pure check-gated RWKV-7->Qwen3-8B escalation (Waves Y6-v2/Y6-v3/Y7)
+  latent-soft-codec       Layer-0 256 B INT8+FP16 noise-projected soft-embedding codec (128x vs BF16) & F=0/32/128 filler-survival controls (Waves Z4/Z5/Z8)
+
 Rules:
   The output directory must not exist; its parent directory must exist.
+  Default-off RSI-Lab upstream commands require `--enable-experiment` (fail closed when omitted).
   Writes inputs.json, results.json, summary.md, and finally an empty COMPLETE marker.
   All harnesses run as deterministic bounded_contract_harness or blocked_on_artifacts checks;
   no physical GPU, Apple M2 Ultra, Tenstorrent P150, TPU v7x, FPGA, or live serve runs locally.
@@ -273,11 +278,39 @@ enum Command {
     LingFp8KvAllocCap(PathBuf),
     Batch9Suite(PathBuf),
     ActivationInjectionControls(PathBuf),
+    ModularCheckRouting(PathBuf),
+    LatentSoftCodec(PathBuf),
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
     match args {
         [arg] if arg == "--help" || arg == "-h" => Ok(Command::Help),
+        [command, flag1, path, flag2]
+            if flag1 == "--out"
+                && !path.is_empty()
+                && !path.starts_with('-')
+                && flag2 == "--enable-experiment" =>
+        {
+            let out = PathBuf::from(path);
+            match command.as_str() {
+                "modular-check-routing" => Ok(Command::ModularCheckRouting(out)),
+                "latent-soft-codec" => Ok(Command::LatentSoftCodec(out)),
+                other => Err(format!("unknown experimental command `{other}`")),
+            }
+        }
+        [command, flag1, flag2, path]
+            if flag1 == "--enable-experiment"
+                && flag2 == "--out"
+                && !path.is_empty()
+                && !path.starts_with('-') =>
+        {
+            let out = PathBuf::from(path);
+            match command.as_str() {
+                "modular-check-routing" => Ok(Command::ModularCheckRouting(out)),
+                "latent-soft-codec" => Ok(Command::LatentSoftCodec(out)),
+                other => Err(format!("unknown experimental command `{other}`")),
+            }
+        }
         [command, flag, path] if flag == "--out" && !path.is_empty() && !path.starts_with('-') => {
             let out = PathBuf::from(path);
             match command.as_str() {
@@ -384,6 +417,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "ling-fp8kv-alloc-cap" => Ok(Command::LingFp8KvAllocCap(out)),
                 "batch9-suite" => Ok(Command::Batch9Suite(out)),
                 "activation-injection-controls" => Ok(Command::ActivationInjectionControls(out)),
+                "modular-check-routing" | "latent-soft-codec" => Err(format!(
+                    "command `{command}` is default-off and requires `--enable-experiment`"
+                )),
                 other => Err(format!("unknown command `{other}`")),
             }
         }
@@ -1467,6 +1503,25 @@ fn run(command: Command) -> Result<String, String> {
             publish_with_manifest(&path, &inputs, &results, &summary, &manifest)?;
             Ok(summary)
         }
+        Command::ModularCheckRouting(path) => {
+            let report = modular_check_routing::run_harness(true)?;
+            let inputs = modular_check_routing::inputs_json(&report);
+            let results = modular_check_routing::results_json(&report);
+            let summary = modular_check_routing::summary_markdown(&report);
+            let manifest =
+                modular_check_routing::manifest_json(&report, &inputs, &results, &summary);
+            publish_with_manifest(&path, &inputs, &results, &summary, &manifest)?;
+            Ok(summary)
+        }
+        Command::LatentSoftCodec(path) => {
+            let report = latent_soft_codec::run_harness(true)?;
+            let inputs = latent_soft_codec::inputs_json(&report);
+            let results = latent_soft_codec::results_json(&report);
+            let summary = latent_soft_codec::summary_markdown(&report);
+            let manifest = latent_soft_codec::manifest_json(&report, &inputs, &results, &summary);
+            publish_with_manifest(&path, &inputs, &results, &summary, &manifest)?;
+            Ok(summary)
+        }
     }
 }
 
@@ -1604,6 +1659,25 @@ mod tests {
             "activation-injection-controls",
         ] {
             assert!(parse(&[cmd.into(), "--out".into(), "out-dir".into()]).is_ok());
+        }
+        for cmd in ["modular-check-routing", "latent-soft-codec"] {
+            // Default-off: must fail closed without --enable-experiment
+            assert!(parse(&[cmd.into(), "--out".into(), "out-dir".into()]).is_err());
+            // Both flag orders accepted when --enable-experiment is passed
+            assert!(parse(&[
+                cmd.into(),
+                "--enable-experiment".into(),
+                "--out".into(),
+                "out-dir".into(),
+            ])
+            .is_ok());
+            assert!(parse(&[
+                cmd.into(),
+                "--out".into(),
+                "out-dir".into(),
+                "--enable-experiment".into(),
+            ])
+            .is_ok());
         }
         for bad in [
             vec!["unknown", "--out", "dir"],

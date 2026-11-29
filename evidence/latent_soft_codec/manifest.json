@@ -1,0 +1,16 @@
+{
+  "schema": "inference-lab.latent-soft-codec.evidence.v1",
+  "command": ["inference-lab", "latent-soft-codec", "--enable-experiment", "--out", "evidence/latent_soft_codec"],
+  "execution_class": "bounded_contract_harness",
+  "hardware_gate_status": "unavailable_hardware_runtime",
+  "default_off": true,
+  "requires_enable_experiment": true,
+  "synthetic_contract_fixture": true,
+  "digest_algorithm": "sha256",
+  "artifact_sha256": {
+    "inputs.json": "a9f6fc9aae7d10535ad9687462db1ae4d788d1bcf22f71c066da36d3af12436b",
+    "results.json": "0a9f06a74b062918f0403428ead4042f6ffe2d080af19e689b78edb56f656c55",
+    "summary.md": "f66542638168465d4739f21ebc4f7d4db365ea35988e19c3a8016700e6746b03",
+    "COMPLETE": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

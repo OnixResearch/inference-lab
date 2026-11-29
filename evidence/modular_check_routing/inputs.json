@@ -1,0 +1,17 @@
+{
+  "schema": "inference-lab.modular-check-routing.inputs.v1",
+  "execution_class": "bounded_contract_harness",
+  "default_off": true,
+  "default_enabled": false,
+  "requires_enable_experiment": true,
+  "synthetic_contract_fixture": true,
+  "router_dim": 16,
+  "num_experts": 3,
+  "retention_gate_limit": 0.0001,
+  "cohorts": ["wave_y6v3_e2_n36", "wave_y7_e3_n54"],
+  "pinned_upstream_references": {
+    "wave_y6v2": "OnixResearch/rsi-lab@823b131e (HYBRID_MIX_V2_RESULTS.json sha256:6ac016a2b86c655c895e0cb707e7b766d079369c36d16b63a9469e3eaa51b06d)",
+    "wave_y6v3": "OnixResearch/rsi-lab@f76512e4 (HYBRID_MIX_V3_RESULTS.json sha256:a62bf3ee)",
+    "wave_y7": "OnixResearch/rsi-lab@158874a6 (HYBRID_MIX_V4_E3_RESULTS.json sha256:557e22a38ed5fb21a8b51c3e36850298d5b176bda7820fc668ba54fbdbb7c310)"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "schema": "inference-lab.latent-soft-codec.inputs.v1",
+  "execution_class": "bounded_contract_harness",
+  "default_off": true,
+  "default_enabled": false,
+  "requires_enable_experiment": true,
+  "synthetic_contract_fixture": true,
+  "num_slots": 8,
+  "hidden_size": 2048,
+  "rank_per_slot": 30,
+  "u_slot_dims": 4,
+  "u_emb_dims": 16,
+  "exact_wire_bytes": 256,
+  "bf16_wire_bytes": 32768,
+  "num_episodes": 32,
+  "filler_levels": [0, 32, 128],
+  "pinned_upstream_references": {
+    "wave_z4": "OnixResearch/rsi-lab@2de6814b (LATENT_TELEPATHY_Z4_RESULTS.json sha256:75850de47cddc15e9f97b66a585881e7c91fd9d7ff544b9c6435f1cd17858d47)",
+    "wave_z5": "OnixResearch/rsi-lab@39aa7c2c (LATENT_RSI_Z5_RESULTS.json sha256:a14ab2ff995ea29c375ae102750cc7e9940fe9c9f57f90a4886d08f6cb104ed7)",
+    "wave_z8": "OnixResearch/rsi-lab@62bdd3d9 (WAVE_Z8_NONLINEAR_LATENT_RESULTS.json sha256:d0a14756264914e7548d5456954d876b228acaf610896a32d1f26d9c6a40d3a3)"
+  }
+}

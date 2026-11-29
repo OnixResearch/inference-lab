@@ -1,0 +1,16 @@
+{
+  "schema": "inference-lab.modular-check-routing.evidence.v1",
+  "command": ["inference-lab", "modular-check-routing", "--enable-experiment", "--out", "evidence/modular_check_routing"],
+  "execution_class": "bounded_contract_harness",
+  "hardware_gate_status": "unavailable_hardware_runtime",
+  "default_off": true,
+  "requires_enable_experiment": true,
+  "synthetic_contract_fixture": true,
+  "digest_algorithm": "sha256",
+  "artifact_sha256": {
+    "inputs.json": "c8fc7b0d9edfe010009a13e39acc50a45edd0a1fad203f5b2f2d115e052aa52a",
+    "results.json": "9a42d4c4eb500fc941dabc6d1709691fcdbcb74c76907100cc71b6680a76aad9",
+    "summary.md": "d7fef91cc55901548762abb2c0d9d89d10b3a6ebedbeb0562330392b87906cf1",
+    "COMPLETE": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}
