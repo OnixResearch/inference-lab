@@ -46,3 +46,19 @@ Comparing models solely by parameter count omits the KV-cache memory and decode-
 1. **Pause-and-Verify Swarm Concurrency:** When code-generation agents pause `0.5–2 s` for Alive2 / Lean 4 verification, RWKV agents snapshot their entire long-context state in `12.5–33 MiB` (`~7 ms` memcpy), allowing `100×–1,000×` higher resident swarm concurrency per GiB without KV-cache pinning or prefill recomputation.
 2. **Decode-Bandwidth Scaling:** At `B=64, L=8K`, `Qwen3-8B` must stream `~88.4 GiB/step` vs. `16.5 GiB/step` for `RWKV7-7.2B` (`5.4×` memory-bandwidth penalty per generated token).
 3. **Mandatory Dual-Axis Evaluation:** Benchmark recurrent vs. Transformer models under **both** (a) **matched parameter count** (`RWKV7-7.2B` vs. `Qwen3-8B`) to expose any finite-state recall/copying cliff, and (b) **matched total VRAM budget** (`32–48 GiB` cap) measuring **verified solves per wall-second per GiB**.
+
+---
+
+## 3. `GPU-HW-46C` Live Multi-Step Recurrent Drift, `STATE_FORK` Replay, & Measured GB10 Memory (`7d7622dc`)
+
+Receipt: `verification/gpu-lower/receipts/hw46c-drift-parity-receipt.json` (Tier C — Empirically Validated on Pinned GB10/Driver `580.173.02`, CUDA `13.0`; `13.3B` remains strictly `jit_only`):
+
+| Model (`spark-e442` GB10) | Horizon | `B=1` BF16x8 vs. FP32 CPU | `B=64` MMA (4 distinct lanes) vs. FP32 | 128-tok `STATE_FORK` Replay (4 siblings × 32 tok) | Measured `cuMemAlloc` (weights + `B=64` state + act) |
+| --- | ---: | --- | --- | --- | ---: |
+| **`RWKV7-G1j-1.5B`** | `T=512` | `100.00%` top-1 (`2048/2048`), `KL = 1.08e-11`, `min_cos = 1.000000` | `99.66%` top-1, `99.49%` top-5, `KL = 5.01e-5`, `min_cos = 0.999980` | `100%` bit-exact (`max_err = 0.0`), `fork = 2.44–3.35 ms` | **`3.912 GB`** (`3.055 + 0.839 + 0.018`) |
+| **`RWKV7-G1j-2.9B`** | `T=256` | `100.00%` top-1, `KL = 7.76e-12`, `min_cos = 1.000000` | `99.61%` top-1, `99.53%` top-5, `KL = 4.46e-5`, `min_cos = 0.999911` | `100%` bit-exact (`max_err = 0.0`), `fork = 0.24–4.25 ms` | **`7.308 GB`** (`5.895 + 1.384 + 0.028`) |
+| **`RWKV7-G1j-7.2B`** | `T=256` | `100.00%` top-1, `KL = 4.84e-12`, `min_cos = 1.000000` | `99.41%` top-1, `99.67%` top-5, `KL = 3.16e-5`, `min_cos = 0.999990` | `100%` bit-exact (`max_err = 0.0`), `fork = 2.66–3.96 ms` | **`16.648 GB`** (`14.398 + 2.215 + 0.035`) |
+
+- Zero NaNs/Infs across all steps and lanes; measured `7.2B` `B=64` allocation (`16.648 GB`) confirms the theoretical `16.5 GiB` calculation within 1%.
+- Synchronized per-step `cuCtxSynchronize` decode latency (`p50/p95/p99`, warmup=8 excluded): `1.5B` `B=1` `31.1/34.1/34.5 ms` / `B=64` `101.9/182.3/186.0 ms`; `2.9B` `B=1` `69.9/81.2/81.3 ms` / `B=64` `144.5/160.6/164.0 ms`; `7.2B` `B=1` `148.7/154.1/154.5 ms` / `B=64` `338.3/350.3/350.8 ms`.
+- *Scope note:* Teacher-forced KL/top-1 does not substitute for free-running long-horizon task evaluation or same-box Transformer baselines (`GPU-HW-46B`).
