@@ -20,13 +20,13 @@ use inference_lab::{
     lfm3_d1_decision, lifecycle, ling_fp8kv_alloc_cap, link_sparse_attention, linquant_recurrent,
     loop_kv_compression, macaq_r, maya_ik2_serve, mimo_hysparse2_kv, mit_qda_quant, mla_comparison,
     modular_check_routing, moe_spec_roofline, mtp_decoder, native_recurrent_bench, nemotron_spark,
-    nvfp4_mxfp8, nvme_coalescing, parasite_feature_control, pdl_breakable_graphs, perseus_mpk_rdma,
-    phoenix_nano, power, proof_completion, qsa_state_coherence, quark_eval, qwen35_neuron_steering,
-    qwen38_longbook_gdn, qwen38_qsa, qwen38_quant, related_work, rsi_bench, rwkv_ggml, rwkv_leaf,
-    saber_dflash2_power, seed, serving_bench, serving_hill_climb, silicon_codesign_audit,
-    simplehc_mhc, spark_copydrafter, spark_engines, spark_kv_checkpoint, spark_rdma_tp, sparse_moe,
-    split_m2_p150, stage, structured_read, tensorlean_kernel_verify, tiered_eval,
-    tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
+    nemotron_ssm_rsi, nvfp4_mxfp8, nvme_coalescing, parasite_feature_control, pdl_breakable_graphs,
+    perseus_mpk_rdma, phoenix_nano, power, proof_completion, qsa_state_coherence, quark_eval,
+    qwen35_neuron_steering, qwen38_longbook_gdn, qwen38_qsa, qwen38_quant, related_work, rsi_bench,
+    rwkv_ggml, rwkv_leaf, saber_dflash2_power, seed, serving_bench, serving_hill_climb,
+    silicon_codesign_audit, simplehc_mhc, spark_copydrafter, spark_engines, spark_kv_checkpoint,
+    spark_rdma_tp, sparse_moe, split_m2_p150, stage, structured_read, tensorlean_kernel_verify,
+    tiered_eval, tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
     unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion,
 };
 
@@ -160,6 +160,9 @@ Batch 9 commands (#85-#95):
 Issue #96 commands:
   activation-injection-controls Issue #96 Default-off concept-injection anomaly sweep, SAE refusal/truthfulness controls & non-circularity guard (#45, #77, #94)
 
+Nemotron-3.5-Lightning Hybrid Mamba-2 SSM & Dual-Spark RSI commands:
+  nemotron-ssm-rsi        Batch-jitter audit (1,4,8), <10s delta hot-reload contract & Mamba-2 SSM-state snapshot/inject (supports --audit-batch-jitter / --bench-hot-reload / --validate-ssm-state with --input FILE.json)
+
 Default-off RSI-Lab upstream commands (require `--enable-experiment`):
   modular-check-routing   Prompt-locked E=3 modular routing, 0.0 birth drift & pure check-gated RWKV-7->Qwen3-8B escalation (Waves Y6-v2/Y6-v3/Y7)
   latent-soft-codec       Layer-0 256 B INT8+FP16 noise-projected soft-embedding codec (128x vs BF16) & F=0/32/128 filler-survival controls (Waves Z4/Z5/Z8)
@@ -278,13 +281,47 @@ enum Command {
     LingFp8KvAllocCap(PathBuf),
     Batch9Suite(PathBuf),
     ActivationInjectionControls(PathBuf),
+    NemotronSsmRsi(PathBuf),
+    NemotronSsmAuditBatchJitter { input: PathBuf, out: PathBuf },
+    NemotronSsmBenchHotReload { input: PathBuf, out: PathBuf },
+    NemotronSsmValidateState { input: PathBuf, out: PathBuf },
     ModularCheckRouting(PathBuf),
     LatentSoftCodec(PathBuf),
+}
+
+fn parse_nemotron_ssm_mode(
+    mode_flag: &str,
+    input: PathBuf,
+    out: PathBuf,
+) -> Result<Command, String> {
+    match mode_flag {
+        "--audit-batch-jitter" => Ok(Command::NemotronSsmAuditBatchJitter { input, out }),
+        "--bench-hot-reload" => Ok(Command::NemotronSsmBenchHotReload { input, out }),
+        "--validate-ssm-state" => Ok(Command::NemotronSsmValidateState { input, out }),
+        other => Err(format!("unknown nemotron-ssm-rsi mode flag `{other}`")),
+    }
 }
 
 fn parse(args: &[String]) -> Result<Command, String> {
     match args {
         [arg] if arg == "--help" || arg == "-h" => Ok(Command::Help),
+        [command, mode_flag, f1, p1, f2, p2]
+            if command == "nemotron-ssm-rsi"
+                && !p1.is_empty()
+                && !p1.starts_with('-')
+                && !p2.is_empty()
+                && !p2.starts_with('-') =>
+        {
+            match (f1.as_str(), f2.as_str()) {
+                ("--input", "--out") => {
+                    parse_nemotron_ssm_mode(mode_flag, PathBuf::from(p1), PathBuf::from(p2))
+                }
+                ("--out", "--input") => {
+                    parse_nemotron_ssm_mode(mode_flag, PathBuf::from(p2), PathBuf::from(p1))
+                }
+                _ => Err("expected `nemotron-ssm-rsi <mode> --input FILE --out NEW_DIR`".into()),
+            }
+        }
         [command, flag1, path, flag2]
             if flag1 == "--out"
                 && !path.is_empty()
@@ -417,6 +454,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "ling-fp8kv-alloc-cap" => Ok(Command::LingFp8KvAllocCap(out)),
                 "batch9-suite" => Ok(Command::Batch9Suite(out)),
                 "activation-injection-controls" => Ok(Command::ActivationInjectionControls(out)),
+                "nemotron-ssm-rsi" => Ok(Command::NemotronSsmRsi(out)),
                 "modular-check-routing" | "latent-soft-codec" => Err(format!(
                     "command `{command}` is default-off and requires `--enable-experiment`"
                 )),
@@ -1503,6 +1541,28 @@ fn run(command: Command) -> Result<String, String> {
             publish_with_manifest(&path, &inputs, &results, &summary, &manifest)?;
             Ok(summary)
         }
+        Command::NemotronSsmRsi(path) => {
+            let report = nemotron_ssm_rsi::run_default_harness();
+            let inputs = nemotron_ssm_rsi::inputs_json(&report);
+            let results = nemotron_ssm_rsi::results_json(&report);
+            let summary = nemotron_ssm_rsi::summary_markdown(&report);
+            let manifest = nemotron_ssm_rsi::manifest_json(
+                "default_harness",
+                &inputs,
+                &results,
+                &summary,
+                Some("hot_reload_benchmark_digest"),
+                Some(&report.hot_reload_report.benchmark_digest.hex),
+            );
+            publish_with_manifest(&path, &inputs, &results, &summary, &manifest)?;
+            Ok(summary)
+        }
+        Command::NemotronSsmAuditBatchJitter { .. }
+        | Command::NemotronSsmBenchHotReload { .. }
+        | Command::NemotronSsmValidateState { .. } => Err(
+            "internal dispatch error: live nemotron-ssm-rsi modes must route via run_with_status"
+                .into(),
+        ),
         Command::ModularCheckRouting(path) => {
             let report = modular_check_routing::run_harness(true)?;
             let inputs = modular_check_routing::inputs_json(&report);
@@ -1525,6 +1585,121 @@ fn run(command: Command) -> Result<String, String> {
     }
 }
 
+enum RunOutcome {
+    Accepted(String),
+    GateRejected(String),
+}
+
+fn read_input_json(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path)
+        .map_err(|error| format!("cannot read input JSON {}: {error}", path.display()))
+}
+
+fn live_input_manifest_json(mode: &str, raw_input: &str) -> String {
+    let input_sha = inference_lab::json::sha256_hex(raw_input.as_bytes());
+    format!(
+        concat!(
+            "{{\n",
+            "  \"schema\": \"inference-lab.nemotron-ssm-rsi.live-input.v1\",\n",
+            "  \"mode\": {},\n",
+            "  \"input_sha256\": {},\n",
+            "  \"input_bytes\": {}\n",
+            "}}\n"
+        ),
+        inference_lab::json::quote(mode),
+        inference_lab::json::quote(&input_sha),
+        raw_input.len()
+    )
+}
+
+fn run_with_status(command: Command) -> Result<RunOutcome, String> {
+    match command {
+        Command::NemotronSsmAuditBatchJitter { input, out } => {
+            let raw = read_input_json(&input)?;
+            let parsed = nemotron_ssm_rsi::parse_batch_jitter_input_json(&raw)?;
+            let report = nemotron_ssm_rsi::audit_batch_jitter(&parsed);
+            let inputs = live_input_manifest_json("audit_batch_jitter", &raw);
+            let results = nemotron_ssm_rsi::batch_jitter_report_to_json(&report);
+            let summary = format!(
+                "# Nemotron-3.5-Lightning Batch-Jitter Audit\n\n- **Verdict:** `{}`\n- **Recommended max concurrency:** `batch_{}`\n- **Detail:** {}\n",
+                report.verdict.as_str(),
+                report.recommended_max_concurrency.batch_size(),
+                report.detail
+            );
+            let manifest = nemotron_ssm_rsi::manifest_json(
+                "audit_batch_jitter",
+                &inputs,
+                &results,
+                &summary,
+                Some("audit_digest"),
+                Some(&report.audit_digest.hex),
+            );
+            publish_with_manifest(&out, &inputs, &results, &summary, &manifest)?;
+            if report.verdict.is_pass() {
+                Ok(RunOutcome::Accepted(summary))
+            } else {
+                Ok(RunOutcome::GateRejected(summary))
+            }
+        }
+        Command::NemotronSsmBenchHotReload { input, out } => {
+            let raw = read_input_json(&input)?;
+            let parsed = nemotron_ssm_rsi::parse_hot_reload_input_json(&raw)?;
+            let report = nemotron_ssm_rsi::evaluate_hot_reload_benchmark(&parsed);
+            let inputs = live_input_manifest_json("bench_hot_reload", &raw);
+            let results = nemotron_ssm_rsi::hot_reload_report_to_json(&report);
+            let summary = format!(
+                "# Nemotron-3.5-Lightning Delta Hot-Reload Contract\n\n- **Verdict:** `{}`\n- **Target p95:** `{} ms`\n- **Detail:** {}\n",
+                report.verdict.as_str(),
+                inference_lab::json::finite_f64(report.target_max_p95_ms),
+                report.detail
+            );
+            let manifest = nemotron_ssm_rsi::manifest_json(
+                "bench_hot_reload",
+                &inputs,
+                &results,
+                &summary,
+                Some("benchmark_digest"),
+                Some(&report.benchmark_digest.hex),
+            );
+            publish_with_manifest(&out, &inputs, &results, &summary, &manifest)?;
+            if report.verdict.is_pass() {
+                Ok(RunOutcome::Accepted(summary))
+            } else {
+                Ok(RunOutcome::GateRejected(summary))
+            }
+        }
+        Command::NemotronSsmValidateState { input, out } => {
+            let raw = read_input_json(&input)?;
+            let parsed = nemotron_ssm_rsi::parse_ssm_injection_input_json(&raw)?;
+            let receipt = nemotron_ssm_rsi::execute_ssm_injection(&parsed);
+            let inputs = live_input_manifest_json("validate_ssm_state", &raw);
+            let results = nemotron_ssm_rsi::ssm_receipt_to_json(&receipt);
+            let summary = format!(
+                "# Nemotron-Latent-v1 Mamba-2 SSM-State Contract\n\n- **Verdict:** `{}`\n- **Arm:** `{}`\n- **Wire bytes:** `{}`\n- **Detail:** {}\n",
+                receipt.verdict.as_str(),
+                receipt.arm.as_str(),
+                receipt.total_wire_bytes,
+                receipt.detail
+            );
+            let manifest = nemotron_ssm_rsi::manifest_json(
+                "validate_ssm_state",
+                &inputs,
+                &results,
+                &summary,
+                Some("receipt_digest"),
+                Some(&receipt.receipt_digest.hex),
+            );
+            publish_with_manifest(&out, &inputs, &results, &summary, &manifest)?;
+            if receipt.verdict.is_valid() {
+                Ok(RunOutcome::Accepted(summary))
+            } else {
+                Ok(RunOutcome::GateRejected(summary))
+            }
+        }
+        other => run(other).map(RunOutcome::Accepted),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = match parse(&args) {
@@ -1534,10 +1709,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(command) {
-        Ok(output) => {
+    match run_with_status(command) {
+        Ok(RunOutcome::Accepted(output)) => {
             print!("{output}");
             ExitCode::SUCCESS
+        }
+        Ok(RunOutcome::GateRejected(output)) => {
+            print!("{output}");
+            ExitCode::from(3)
         }
         Err(error) => {
             eprintln!("inference-lab: {error}");
@@ -1657,8 +1836,33 @@ mod tests {
             "ling-fp8kv-alloc-cap",
             "batch9-suite",
             "activation-injection-controls",
+            "nemotron-ssm-rsi",
         ] {
             assert!(parse(&[cmd.into(), "--out".into(), "out-dir".into()]).is_ok());
+        }
+        for mode in [
+            "--audit-batch-jitter",
+            "--bench-hot-reload",
+            "--validate-ssm-state",
+        ] {
+            assert!(parse(&[
+                "nemotron-ssm-rsi".into(),
+                mode.into(),
+                "--input".into(),
+                "payload.json".into(),
+                "--out".into(),
+                "out-dir".into(),
+            ])
+            .is_ok());
+            assert!(parse(&[
+                "nemotron-ssm-rsi".into(),
+                mode.into(),
+                "--out".into(),
+                "out-dir".into(),
+                "--input".into(),
+                "payload.json".into(),
+            ])
+            .is_ok());
         }
         for cmd in ["modular-check-routing", "latent-soft-codec"] {
             // Default-off: must fail closed without --enable-experiment

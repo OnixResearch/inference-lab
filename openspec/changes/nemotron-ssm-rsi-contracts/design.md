@@ -1,0 +1,5 @@
+# Design: Nemotron-3.5-Lightning Hybrid Mamba-2 SSM & Dual-Spark RSI Contracts
+
+- **Pure Core (`src/nemotron_ssm_rsi.rs`, `src/json_parse.rs`):** Zero external dependencies, `#![forbid(unsafe_code)]`, zero `unwrap()`/`expect()`/`panic!()` in non-test code, exhaustive typed enums (`BatchConcurrencyTier`, `ReloadMode`, `SsmInjectionArm`, `SsmDtype`, exact `E_*` error enums), and hard collection bounds (`MAX_JITTER_TASKS = 4096`, `MAX_RELOAD_TRIALS = 1024`, `MAX_SSM_LAYERS = 23`, `MAX_SSM_LAYER_ELEMENTS = 16384`).
+- **Topology Grounding:** Exact 52-layer Nemotron-3.5-Lightning layout (`23` Mamba-2 layers, `6` Attention layers, `23` MoE layers). Attempting to snapshot/inject an Attention or MoE layer fails closed with `E_SSM_NON_MAMBA_LAYER`.
+- **Imperative Shell (`src/main.rs`):** Reads `--input` JSON in live modes, writes only SHA-256 + byte length to `inputs.json` (zero host paths), publishes `results.json`, `summary.md`, `manifest.json`, and empty `COMPLETE` last, returning exit code `0` on pass/valid and `3` on fail-closed gate rejection.

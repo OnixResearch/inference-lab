@@ -1,0 +1,11 @@
+{
+  "schema": "inference-lab.nemotron-ssm-rsi.manifest.v1",
+  "mode": "default_harness",
+  "extra_digest_label": "hot_reload_benchmark_digest",
+  "extra_digest_sha256": "ff9c4812dc01d472f7c76dc90b849b1122127c3a31d21f27cb2ad8bfe7710056",
+  "files": [
+    {"name": "inputs.json", "sha256": "2104d8778e909455b5ba59408d28463761f725fa38106e0c6aba2d9e1325da0e", "bytes": 351},
+    {"name": "results.json", "sha256": "d09772955c64c8c6456e55e6b8ac1e8ff886ff403c2e44c3ef4de918281477ca", "bytes": 25218},
+    {"name": "summary.md", "sha256": "52555bda4b1363acc2bf61977b48f29da1643ec89919edd914e23bb0aad2481a", "bytes": 779}
+  ]
+}

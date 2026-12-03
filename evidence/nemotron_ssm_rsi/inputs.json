@@ -1,0 +1,11 @@
+{
+  "schema": "inference-lab.nemotron-ssm-rsi.inputs.v1",
+  "execution_class": "bounded_contract_harness",
+  "synthetic_contract_fixture": true,
+  "nemotron_lightning_layers": 52,
+  "nemotron_mamba2_layer_count": 23,
+  "nemotron_attn_layer_count": 6,
+  "batch_tiers": [1, 4, 8],
+  "hot_reload_target_p95_ms": 10000.0,
+  "ssm_norm_match_tol": 0.0001
+}
