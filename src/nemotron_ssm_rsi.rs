@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as FmtWrite;
 
-use crate::json::{finite_f64, opt_f64, opt_str, quote, sha256_hex};
+use crate::json::{finite_f64, opt_f64, opt_str, opt_u64, quote, sha256_hex};
 use crate::json_parse::{
     get_bool, get_f64, get_opt_bool, get_opt_f64, get_opt_str, get_opt_usize, get_required,
     get_str, get_u64, get_usize, parse_json, JsonValue,
@@ -46,6 +46,14 @@ pub const MAX_JITTER_TASKS: usize = 4096;
 pub const MAX_RELOAD_TRIALS: usize = 1024;
 pub const MAX_SSM_LAYERS: usize = 23;
 pub const MAX_SSM_LAYER_ELEMENTS: usize = 16_384;
+/// Bounded maximum tensor elements per layer when validating full-scale Nemotron-3.5
+/// Mamba-2 `(H, P, N)` snapshots via per-head norm summaries + raw tensor SHA-256 digest
+/// (easily covers `64x64x128 = 524,288` and `128x64x128 = 1,048,576`).
+pub const MAX_SSM_SUMMARY_LAYER_ELEMENTS: usize = 4_194_304;
+/// Maximum supported Mamba-2 heads per layer for per-head L2 norm checks.
+pub const MAX_SSM_HEADS: usize = 512;
+/// Nemotron-3.5-Lightning causal 1D conv kernel width (`conv_state` retains `d_conv - 1 = 3` steps).
+pub const NEMOTRON_MAMBA2_DEFAULT_D_CONV: usize = 4;
 
 /// Default gate thresholds.
 pub const DEFAULT_HOT_RELOAD_TARGET_MS: f64 = 10_000.0;
@@ -53,6 +61,11 @@ pub const DEFAULT_MAX_TOKEN_DIVERGENCE_RATE: f64 = 0.05;
 pub const DEFAULT_MAX_PASS_RATE_DROP: f64 = 0.02;
 pub const DEFAULT_MAX_ABS_LOGIT_DIFF: f64 = 1e-2;
 pub const SSM_NORM_MATCH_TOL: f64 = 1e-4;
+pub const SSM_NORM_EPS: f64 = 1e-12;
+/// Calibrated relative L2 norm-matching tolerances for post-cast Mamba-2 tensor precisions.
+pub const SSM_NORM_REL_TOL_FP32: f64 = 1e-4;
+pub const SSM_NORM_REL_TOL_FP16: f64 = 2e-3;
+pub const SSM_NORM_REL_TOL_BF16: f64 = 1e-2;
 pub const SSM_MAX_ALPHA: f64 = 1.0;
 
 /// Returns `true` iff `layer_idx` is one of the 23 Mamba-2 layers in Nemotron-3.5-Lightning.
@@ -1053,14 +1066,18 @@ pub enum SsmInjectionArm {
     ActiveTransfer,
     PlaceboNormMatched,
     CounterfactualSwap,
+    EqualBandwidthText,
+    BlendWithZeros,
 }
 
 impl SsmInjectionArm {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::None,
         Self::ActiveTransfer,
         Self::PlaceboNormMatched,
         Self::CounterfactualSwap,
+        Self::EqualBandwidthText,
+        Self::BlendWithZeros,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1069,6 +1086,8 @@ impl SsmInjectionArm {
             Self::ActiveTransfer => "active_transfer",
             Self::PlaceboNormMatched => "placebo_norm_matched",
             Self::CounterfactualSwap => "counterfactual_swap",
+            Self::EqualBandwidthText => "equal_bandwidth_text",
+            Self::BlendWithZeros => "blend_with_zeros",
         }
     }
 
@@ -1078,7 +1097,68 @@ impl SsmInjectionArm {
             "active_transfer" => Ok(Self::ActiveTransfer),
             "placebo_norm_matched" => Ok(Self::PlaceboNormMatched),
             "counterfactual_swap" => Ok(Self::CounterfactualSwap),
+            "equal_bandwidth_text" => Ok(Self::EqualBandwidthText),
+            "blend_with_zeros" => Ok(Self::BlendWithZeros),
             other => Err(format!("unknown SSM injection arm `{other}`")),
+        }
+    }
+}
+
+/// Explicit policy governing Mamba-2 causal 1D `conv_state` (`d_conv - 1 = 3` tokens)
+/// so Scout's final tokens cannot silently leak outside the recurrent SSM state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ConvStatePolicy {
+    /// Zero/reset Scout's `conv_state` in every arm (only `ssm_state` moves).
+    #[default]
+    ZeroScoutLeak,
+    /// Carry and audit `conv_state` identically across all arms (including placebo and swap).
+    MatchedAllArms,
+}
+
+impl ConvStatePolicy {
+    pub const ALL: [Self; 2] = [Self::ZeroScoutLeak, Self::MatchedAllArms];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ZeroScoutLeak => "zero_scout_leak",
+            Self::MatchedAllArms => "matched_all_arms",
+        }
+    }
+
+    pub fn from_str_strict(raw: &str) -> Result<Self, String> {
+        match raw {
+            "zero_scout_leak" => Ok(Self::ZeroScoutLeak),
+            "matched_all_arms" => Ok(Self::MatchedAllArms),
+            other => Err(format!("unknown conv_state_policy `{other}`")),
+        }
+    }
+}
+
+/// Explicit temporal point where the incoming Mamba-2 SSM state is injected into the receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum SsmInjectionPoint {
+    /// Inject at `t = 0` before Patcher prefill; a zero-norm initial receiver state is legal.
+    PrePrefillT0,
+    /// Convexly blend `(1 - alpha) * S_recv + alpha * S_inc` after receiver prefill.
+    #[default]
+    PostPrefillBlend,
+}
+
+impl SsmInjectionPoint {
+    pub const ALL: [Self; 2] = [Self::PrePrefillT0, Self::PostPrefillBlend];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrePrefillT0 => "pre_prefill_t0",
+            Self::PostPrefillBlend => "post_prefill_blend",
+        }
+    }
+
+    pub fn from_str_strict(raw: &str) -> Result<Self, String> {
+        match raw {
+            "pre_prefill_t0" => Ok(Self::PrePrefillT0),
+            "post_prefill_blend" => Ok(Self::PostPrefillBlend),
+            other => Err(format!("unknown injection_point `{other}`")),
         }
     }
 }
@@ -1107,6 +1187,15 @@ impl SsmDtype {
         }
     }
 
+    /// Calibrated post-cast relative L2 norm tolerance for this storage precision.
+    pub const fn default_rel_norm_tol(self) -> f64 {
+        match self {
+            Self::Fp32 => SSM_NORM_REL_TOL_FP32,
+            Self::Fp16 => SSM_NORM_REL_TOL_FP16,
+            Self::Bf16 => SSM_NORM_REL_TOL_BF16,
+        }
+    }
+
     pub fn from_str_strict(raw: &str) -> Result<Self, String> {
         match raw {
             "float32" | "fp32" => Ok(Self::Fp32),
@@ -1129,8 +1218,12 @@ pub enum SsmErrorCode {
     ZeroNormState,
     NormMismatch,
     CounterfactualFixedPoint,
+    CounterfactualNotPermutation,
+    CounterfactualFamilyMismatch,
     LayerSetMismatch,
     ExcessiveInjectionGain,
+    InvalidDigest,
+    WireBudgetExceeded,
 }
 
 impl SsmErrorCode {
@@ -1145,8 +1238,12 @@ impl SsmErrorCode {
             Self::ZeroNormState => "E_SSM_ZERO_NORM_STATE",
             Self::NormMismatch => "E_SSM_NORM_MISMATCH",
             Self::CounterfactualFixedPoint => "E_SSM_COUNTERFACTUAL_FIXED_POINT",
+            Self::CounterfactualNotPermutation => "E_SSM_COUNTERFACTUAL_NOT_PERMUTATION",
+            Self::CounterfactualFamilyMismatch => "E_SSM_COUNTERFACTUAL_FAMILY_MISMATCH",
             Self::LayerSetMismatch => "E_SSM_LAYER_SET_MISMATCH",
             Self::ExcessiveInjectionGain => "E_SSM_EXCESSIVE_INJECTION_GAIN",
+            Self::InvalidDigest => "E_SSM_INVALID_DIGEST",
+            Self::WireBudgetExceeded => "E_SSM_WIRE_BUDGET_EXCEEDED",
         }
     }
 }
@@ -1174,7 +1271,58 @@ impl SsmContractVerdict {
     }
 }
 
+/// Validate a strict 64-lowercase-hex non-placeholder SHA-256 digest string.
+///
+/// Rejects malformed strings, placeholder labels (e.g. `"sha256:unspecified"` or
+/// `"sha256:nemotron-3.5-lightning-30b-a3b-bf16"`), and degenerate all-same-char hex
+/// strings such as `"0000...0000"` or `"ffff...ffff"`.
+pub fn is_valid_strict_sha256_digest(raw: &str, allow_sha256_prefix: bool) -> bool {
+    let hex = if allow_sha256_prefix {
+        raw.strip_prefix("sha256:").unwrap_or(raw)
+    } else {
+        raw
+    };
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return false;
+    }
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    let mut all_same = true;
+    for &b in bytes {
+        if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        if b != first {
+            all_same = false;
+        }
+    }
+    !all_same
+}
+
+/// Relative L2 norm error `|actual - target| / max(|target|, SSM_NORM_EPS)`.
+pub fn relative_l2_err(actual: f64, target: f64) -> f64 {
+    (actual - target).abs() / target.abs().max(SSM_NORM_EPS)
+}
+
+/// Deterministically derive a per-task placebo shuffle seed from `(base_seed, episode_id)`
+/// so distinct episodes never share an identical permutation even under a shared base seed.
+pub fn derive_task_placebo_seed(base_seed: u64, episode_id: &str) -> u64 {
+    let digest = sha256_hex(format!("nemotron-placebo-seed:{base_seed}:{episode_id}").as_bytes());
+    digest
+        .get(..16)
+        .and_then(|prefix| u64::from_str_radix(prefix, 16).ok())
+        .unwrap_or(base_seed ^ 0x517C_C1B7_2722_0A95)
+}
+
 /// Single Mamba-2 layer recurrent state tensor `(num_heads, head_dim, state_dim)`.
+///
+/// Supports both:
+/// - **Dense inline mode** (`!values.is_empty()`, bounded by `MAX_SSM_LAYER_ELEMENTS`), and
+/// - **Full-scale summary mode** (`values.is_empty()` + `per_head_l2_norms` + 64-hex
+///   `raw_tensor_sha256`), enabling validation of live Nemotron-3.5 `(64, 64, 128)` /
+///   `(128, 64, 128)` tensors without blowing JSON limits.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mamba2LayerStateSpec {
     pub layer_idx: usize,
@@ -1183,6 +1331,8 @@ pub struct Mamba2LayerStateSpec {
     pub state_dim: usize,
     pub dtype: SsmDtype,
     pub values: Vec<f64>,
+    pub per_head_l2_norms: Option<Vec<f64>>,
+    pub raw_tensor_sha256: Option<String>,
 }
 
 impl Mamba2LayerStateSpec {
@@ -1192,10 +1342,72 @@ impl Mamba2LayerStateSpec {
             .checked_mul(self.state_dim)
     }
 
+    pub fn elements_per_head(&self) -> Option<usize> {
+        self.head_dim.checked_mul(self.state_dim)
+    }
+
+    pub fn is_summary_mode(&self) -> bool {
+        self.values.is_empty() && self.per_head_l2_norms.is_some()
+    }
+
     pub fn wire_bytes(&self) -> usize {
-        self.values
-            .len()
+        self.expected_elements()
+            .unwrap_or(self.values.len())
             .saturating_mul(self.dtype.bytes_per_element())
+    }
+
+    /// Compute or return validated per-head L2 norms (length == `num_heads`).
+    pub fn head_l2_norms(&self) -> Result<Vec<f64>, SsmErrorCode> {
+        if self.num_heads == 0 || self.num_heads > MAX_SSM_HEADS {
+            return Err(if self.num_heads == 0 {
+                SsmErrorCode::ShapeMismatch
+            } else {
+                SsmErrorCode::CapacityExceeded
+            });
+        }
+        if !self.values.is_empty() {
+            let Some(head_elems) = self.elements_per_head() else {
+                return Err(SsmErrorCode::CapacityExceeded);
+            };
+            let Some(expected) = self.expected_elements() else {
+                return Err(SsmErrorCode::CapacityExceeded);
+            };
+            if head_elems == 0 || self.values.len() != expected {
+                return Err(SsmErrorCode::ShapeMismatch);
+            }
+            let mut out = Vec::with_capacity(self.num_heads);
+            for h in 0..self.num_heads {
+                let start = h.saturating_mul(head_elems);
+                let end = start.saturating_add(head_elems);
+                let Some(slice) = self.values.get(start..end) else {
+                    return Err(SsmErrorCode::ShapeMismatch);
+                };
+                out.push(l2_norm_f64(slice)?);
+            }
+            Ok(out)
+        } else if let Some(norms) = &self.per_head_l2_norms {
+            if norms.len() != self.num_heads {
+                return Err(SsmErrorCode::ShapeMismatch);
+            }
+            for &n in norms {
+                if !n.is_finite() || n < 0.0 {
+                    return Err(SsmErrorCode::NonFiniteValue);
+                }
+            }
+            Ok(norms.clone())
+        } else {
+            Err(SsmErrorCode::ShapeMismatch)
+        }
+    }
+
+    /// Compute full-layer L2 norm from dense `values` or `per_head_l2_norms`.
+    pub fn layer_l2_norm(&self) -> Result<f64, SsmErrorCode> {
+        if !self.values.is_empty() {
+            l2_norm_f64(&self.values)
+        } else {
+            let head_norms = self.head_l2_norms()?;
+            l2_norm_f64(&head_norms)
+        }
     }
 }
 
@@ -1204,9 +1416,22 @@ impl Mamba2LayerStateSpec {
 pub struct Mamba2StateSnapshot {
     pub snapshot_id: String,
     pub episode_id: String,
+    pub family_id: Option<String>,
     pub model_digest: String,
     pub filler_tokens: usize,
+    pub filler_corpus_sha256: Option<String>,
+    pub raw_tensor_sha256: Option<String>,
+    pub conv_state_sha256: Option<String>,
     pub layers: Vec<Mamba2LayerStateSpec>,
+}
+
+/// Options controlling fail-closed validation of a [`Mamba2StateSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SnapshotValidationOptions {
+    /// Permit zero-norm layers (legal ONLY for receiver snapshots at `SsmInjectionPoint::PrePrefillT0`).
+    pub allow_zero_norm: bool,
+    /// Require strict 64-hex non-placeholder `model_digest` (and `filler_corpus_sha256` when `filler_tokens > 0`).
+    pub strict_digest: bool,
 }
 
 /// Request to validate & apply a sender->receiver Mamba-2 SSM-state injection.
@@ -1217,8 +1442,16 @@ pub struct SsmInjectionRequest {
     pub alpha: f64,
     pub placebo_seed: u64,
     pub target_norm_override: Option<f64>,
+    pub norm_rel_tol_override: Option<f64>,
+    pub conv_state_policy: ConvStatePolicy,
+    pub injection_point: SsmInjectionPoint,
+    pub max_wire_bytes: Option<usize>,
+    pub wire_bytes_override: Option<usize>,
+    pub strict_digest: bool,
+    pub require_same_family_counterfactual: bool,
     pub sender_snapshot: Mamba2StateSnapshot,
     pub receiver_snapshot: Mamba2StateSnapshot,
+    pub injected_snapshot: Option<Mamba2StateSnapshot>,
 }
 
 /// Per-layer quantitative metrics emitted after validating/injecting a Mamba-2 state.
@@ -1232,7 +1465,10 @@ pub struct SsmLayerInjectionMetrics {
     pub receiver_pre_l2_norm: f64,
     pub receiver_post_l2_norm: f64,
     pub norm_match_abs_err: f64,
+    pub norm_match_rel_err: f64,
+    pub max_head_norm_match_rel_err: f64,
     pub sender_vs_injected_cosine: f64,
+    pub raw_tensor_sha256: Option<String>,
     pub injected_state_digest: DigestRef,
 }
 
@@ -1242,10 +1478,17 @@ pub struct SsmInjectionReceipt {
     pub request_id: String,
     pub arm: SsmInjectionArm,
     pub alpha: f64,
+    pub conv_state_policy: ConvStatePolicy,
+    pub injection_point: SsmInjectionPoint,
     pub filler_tokens: usize,
+    pub filler_corpus_sha256: Option<String>,
+    pub raw_tensor_sha256: Option<String>,
     pub verdict: SsmContractVerdict,
     pub total_wire_bytes: usize,
+    pub max_wire_bytes: Option<usize>,
     pub max_norm_match_abs_err: f64,
+    pub max_norm_match_rel_err: f64,
+    pub max_head_norm_match_rel_err: f64,
     pub mean_sender_vs_injected_cosine: f64,
     pub layer_metrics: Vec<SsmLayerInjectionMetrics>,
     pub error_codes: Vec<SsmErrorCode>,
@@ -1274,7 +1517,7 @@ pub fn cosine_f64(a: &[f64], b: &[f64]) -> Result<f64, SsmErrorCode> {
     }
     let na = l2_norm_f64(a)?;
     let nb = l2_norm_f64(b)?;
-    if na <= 1e-12 || nb <= 1e-12 {
+    if na <= SSM_NORM_EPS || nb <= SSM_NORM_EPS {
         return Ok(0.0);
     }
     let mut dot = 0.0_f64;
@@ -1297,17 +1540,81 @@ fn layer_values_digest(layer_idx: usize, dtype: SsmDtype, values: &[f64]) -> Dig
     DigestRef::sha256(buf.as_bytes())
 }
 
-/// Validate that a snapshot targets only Nemotron-3.5-Lightning Mamba-2 layers with finite,
-/// non-zero-norm, properly shaped tensors within hard capacity bounds.
-pub fn validate_ssm_snapshot(snapshot: &Mamba2StateSnapshot) -> Result<(), Vec<SsmErrorCode>> {
-    let mut errors = Vec::new();
+fn layer_summary_digest(
+    layer_idx: usize,
+    dtype: SsmDtype,
+    element_count: usize,
+    head_norms: &[f64],
+    raw_sha: Option<&str>,
+) -> DigestRef {
+    let mut buf = format!(
+        "summary|layer={layer_idx}|dtype={}|n={element_count}|raw={}",
+        dtype.as_str(),
+        raw_sha.unwrap_or("")
+    );
+    for &hn in head_norms {
+        buf.push('|');
+        buf.push_str(&finite_f64(hn));
+    }
+    DigestRef::sha256(buf.as_bytes())
+}
+
+fn resolve_snapshot_raw_sha256(snapshot: &Mamba2StateSnapshot) -> Option<String> {
+    if let Some(sha) = &snapshot.raw_tensor_sha256 {
+        return Some(sha.clone());
+    }
     if snapshot.layers.is_empty() {
-        errors.push(SsmErrorCode::EmptySnapshot);
+        return None;
+    }
+    let mut sorted: Vec<(usize, &str)> = Vec::with_capacity(snapshot.layers.len());
+    for layer in &snapshot.layers {
+        let sha = layer.raw_tensor_sha256.as_deref()?;
+        sorted.push((layer.layer_idx, sha));
+    }
+    sorted.sort_by_key(|(idx, _)| *idx);
+    let mut buf = String::from("composite-raw-tensor-sha256");
+    for (idx, sha) in sorted {
+        buf.push('|');
+        let _ = write!(buf, "{idx}:{sha}");
+    }
+    Some(sha256_hex(buf.as_bytes()))
+}
+
+/// Validate a snapshot with explicit zero-norm and strict-digest options.
+pub fn validate_ssm_snapshot_with_options(
+    snapshot: &Mamba2StateSnapshot,
+    opts: SnapshotValidationOptions,
+) -> Result<(), Vec<SsmErrorCode>> {
+    let mut errors = Vec::new();
+    if opts.strict_digest && !is_valid_strict_sha256_digest(&snapshot.model_digest, true) {
+        push_unique(&mut errors, SsmErrorCode::InvalidDigest);
+    }
+    if let Some(sha) = &snapshot.filler_corpus_sha256 {
+        if !is_valid_strict_sha256_digest(sha, false) {
+            push_unique(&mut errors, SsmErrorCode::InvalidDigest);
+        }
+    } else if opts.strict_digest && snapshot.filler_tokens > 0 {
+        push_unique(&mut errors, SsmErrorCode::InvalidDigest);
+    }
+    if let Some(sha) = &snapshot.raw_tensor_sha256 {
+        if !is_valid_strict_sha256_digest(sha, false) {
+            push_unique(&mut errors, SsmErrorCode::InvalidDigest);
+        }
+    }
+    if let Some(sha) = &snapshot.conv_state_sha256 {
+        if !is_valid_strict_sha256_digest(sha, false) {
+            push_unique(&mut errors, SsmErrorCode::InvalidDigest);
+        }
+    }
+
+    if snapshot.layers.is_empty() {
+        push_unique(&mut errors, SsmErrorCode::EmptySnapshot);
         return Err(errors);
     }
     if snapshot.layers.len() > MAX_SSM_LAYERS {
-        errors.push(SsmErrorCode::CapacityExceeded);
+        push_unique(&mut errors, SsmErrorCode::CapacityExceeded);
     }
+
     let mut seen = BTreeSet::new();
     for layer in &snapshot.layers {
         if !is_nemotron_mamba2_layer(layer.layer_idx) {
@@ -1316,24 +1623,84 @@ pub fn validate_ssm_snapshot(snapshot: &Mamba2StateSnapshot) -> Result<(), Vec<S
         if !seen.insert(layer.layer_idx) {
             push_unique(&mut errors, SsmErrorCode::DuplicateLayer);
         }
-        let expected = layer.expected_elements();
-        match expected {
-            None => push_unique(&mut errors, SsmErrorCode::CapacityExceeded),
-            Some(0) => push_unique(&mut errors, SsmErrorCode::ShapeMismatch),
-            Some(n) if n > MAX_SSM_LAYER_ELEMENTS => {
-                push_unique(&mut errors, SsmErrorCode::CapacityExceeded);
+        if let Some(sha) = &layer.raw_tensor_sha256 {
+            if !is_valid_strict_sha256_digest(sha, false) {
+                push_unique(&mut errors, SsmErrorCode::InvalidDigest);
             }
-            Some(n) if n != layer.values.len() => {
-                push_unique(&mut errors, SsmErrorCode::ShapeMismatch);
-            }
-            Some(_) => {}
         }
-        match l2_norm_f64(&layer.values) {
-            Err(code) => push_unique(&mut errors, code),
-            Ok(norm) if norm <= 1e-12 => push_unique(&mut errors, SsmErrorCode::ZeroNormState),
-            Ok(_) => {}
+        if layer.num_heads == 0 {
+            push_unique(&mut errors, SsmErrorCode::ShapeMismatch);
+        } else if layer.num_heads > MAX_SSM_HEADS {
+            push_unique(&mut errors, SsmErrorCode::CapacityExceeded);
+        }
+
+        let expected = layer.expected_elements();
+        if !layer.values.is_empty() {
+            // Dense inline tensor mode.
+            match expected {
+                None => push_unique(&mut errors, SsmErrorCode::CapacityExceeded),
+                Some(0) => push_unique(&mut errors, SsmErrorCode::ShapeMismatch),
+                Some(n) if n > MAX_SSM_LAYER_ELEMENTS => {
+                    push_unique(&mut errors, SsmErrorCode::CapacityExceeded);
+                }
+                Some(n) if n != layer.values.len() => {
+                    push_unique(&mut errors, SsmErrorCode::ShapeMismatch);
+                }
+                Some(_) => {}
+            }
+            match l2_norm_f64(&layer.values) {
+                Err(code) => push_unique(&mut errors, code),
+                Ok(norm) if !opts.allow_zero_norm && norm <= SSM_NORM_EPS => {
+                    push_unique(&mut errors, SsmErrorCode::ZeroNormState);
+                }
+                Ok(_) => {}
+            }
+            // If per_head_l2_norms was ALSO supplied alongside dense values, verify consistency.
+            if let Some(reported) = &layer.per_head_l2_norms {
+                match layer.head_l2_norms() {
+                    Err(code) => push_unique(&mut errors, code),
+                    Ok(computed) => {
+                        if reported.len() != computed.len() {
+                            push_unique(&mut errors, SsmErrorCode::ShapeMismatch);
+                        } else {
+                            let tol = layer.dtype.default_rel_norm_tol();
+                            for (&rep_n, &comp_n) in reported.iter().zip(computed.iter()) {
+                                if !rep_n.is_finite() || rep_n < 0.0 {
+                                    push_unique(&mut errors, SsmErrorCode::NonFiniteValue);
+                                } else if relative_l2_err(rep_n, comp_n) > tol {
+                                    push_unique(&mut errors, SsmErrorCode::NormMismatch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if layer.per_head_l2_norms.is_some() {
+            // Full-scale summary mode (supports live Nemotron-3.5 `(64,64,128)` / `(128,64,128)`).
+            match expected {
+                None => push_unique(&mut errors, SsmErrorCode::CapacityExceeded),
+                Some(0) => push_unique(&mut errors, SsmErrorCode::ShapeMismatch),
+                Some(n) if n > MAX_SSM_SUMMARY_LAYER_ELEMENTS => {
+                    push_unique(&mut errors, SsmErrorCode::CapacityExceeded);
+                }
+                Some(_) => {}
+            }
+            if layer.raw_tensor_sha256.is_none() && snapshot.raw_tensor_sha256.is_none() {
+                push_unique(&mut errors, SsmErrorCode::InvalidDigest);
+            }
+            match layer.layer_l2_norm() {
+                Err(code) => push_unique(&mut errors, code),
+                Ok(norm) if !opts.allow_zero_norm && norm <= SSM_NORM_EPS => {
+                    push_unique(&mut errors, SsmErrorCode::ZeroNormState);
+                }
+                Ok(_) => {}
+            }
+        } else {
+            // Neither dense values nor per-head summary provided.
+            push_unique(&mut errors, SsmErrorCode::ShapeMismatch);
         }
     }
+
     if errors.is_empty() {
         Ok(())
     } else {
@@ -1341,7 +1708,20 @@ pub fn validate_ssm_snapshot(snapshot: &Mamba2StateSnapshot) -> Result<(), Vec<S
     }
 }
 
-/// Rescale a layer's values deterministically to match `target_l2_norm`.
+/// Validate that a snapshot targets only Nemotron-3.5-Lightning Mamba-2 layers with finite,
+/// non-zero-norm, properly shaped tensors within hard capacity bounds.
+pub fn validate_ssm_snapshot(snapshot: &Mamba2StateSnapshot) -> Result<(), Vec<SsmErrorCode>> {
+    validate_ssm_snapshot_with_options(
+        snapshot,
+        SnapshotValidationOptions {
+            allow_zero_norm: false,
+            strict_digest: false,
+        },
+    )
+}
+
+/// Rescale a layer proportionally to match `target_l2_norm` (preserving relative per-head
+/// proportions) and verify relative L2 norm tolerance.
 pub fn norm_match_layer(
     layer: &Mamba2LayerStateSpec,
     target_l2_norm: f64,
@@ -1349,74 +1729,155 @@ pub fn norm_match_layer(
     if !target_l2_norm.is_finite() || target_l2_norm <= 0.0 {
         return Err(SsmErrorCode::NormMismatch);
     }
-    let norm = l2_norm_f64(&layer.values)?;
-    if norm <= 1e-12 {
+    let norm = layer.layer_l2_norm()?;
+    if norm <= SSM_NORM_EPS {
         return Err(SsmErrorCode::ZeroNormState);
     }
     let scale = target_l2_norm / norm;
-    let scaled: Vec<f64> = layer.values.iter().map(|&v| v * scale).collect();
-    let new_norm = l2_norm_f64(&scaled)?;
-    if (new_norm - target_l2_norm).abs() > SSM_NORM_MATCH_TOL {
-        return Err(SsmErrorCode::NormMismatch);
-    }
-    Ok(Mamba2LayerStateSpec {
-        layer_idx: layer.layer_idx,
-        num_heads: layer.num_heads,
-        head_dim: layer.head_dim,
-        state_dim: layer.state_dim,
-        dtype: layer.dtype,
-        values: scaled,
-    })
-}
+    let rel_tol = layer.dtype.default_rel_norm_tol();
 
-/// Construct a deterministic, per-layer norm-matched placebo control by applying a seeded
-/// SplitMix64 Fisher-Yates shuffle + deterministic sign flip to break semantic alignment
-/// while preserving exact per-layer L2 norm (`|norm(placebo) - norm(active)| <= 1e-4`).
-pub fn placebo_shuffle_snapshot(
-    snapshot: &Mamba2StateSnapshot,
-    seed: u64,
-) -> Result<Mamba2StateSnapshot, Vec<SsmErrorCode>> {
-    validate_ssm_snapshot(snapshot)?;
-    let mut rng = SplitMix64::new(seed ^ 0x517C_C1B7_2722_0A95);
-    let mut shuffled_layers = Vec::with_capacity(snapshot.layers.len());
-    for layer in &snapshot.layers {
-        let orig_norm = l2_norm_f64(&layer.values).map_err(|e| vec![e])?;
-        let mut vals = layer.values.clone();
-        let n = vals.len();
-        if n > 1 {
-            for i in (1..n).rev() {
-                let j = (rng.next_u64() as usize) % (i + 1);
-                vals.swap(i, j);
-            }
+    if !layer.values.is_empty() {
+        let scaled: Vec<f64> = layer.values.iter().map(|&v| v * scale).collect();
+        let new_norm = l2_norm_f64(&scaled)?;
+        if relative_l2_err(new_norm, target_l2_norm) > rel_tol {
+            return Err(SsmErrorCode::NormMismatch);
         }
-        // Apply deterministic balanced sign flip so constant/uniform states also decorrelate.
-        for (idx, v) in vals.iter_mut().enumerate() {
-            let bit = (rng.next_u64() ^ (idx as u64)) & 1;
-            if bit == 1 {
-                *v = -*v;
-            }
-        }
-        let candidate = Mamba2LayerStateSpec {
+        let scaled_head_norms = layer
+            .per_head_l2_norms
+            .as_ref()
+            .map(|norms| norms.iter().map(|&n| n * scale).collect());
+        Ok(Mamba2LayerStateSpec {
             layer_idx: layer.layer_idx,
             num_heads: layer.num_heads,
             head_dim: layer.head_dim,
             state_dim: layer.state_dim,
             dtype: layer.dtype,
-            values: vals,
-        };
-        let matched = norm_match_layer(&candidate, orig_norm).map_err(|e| vec![e])?;
-        shuffled_layers.push(matched);
+            values: scaled,
+            per_head_l2_norms: scaled_head_norms,
+            raw_tensor_sha256: if (scale - 1.0).abs() <= SSM_NORM_EPS {
+                layer.raw_tensor_sha256.clone()
+            } else {
+                None
+            },
+        })
+    } else if let Some(head_norms) = &layer.per_head_l2_norms {
+        let scaled_head_norms: Vec<f64> = head_norms.iter().map(|&n| n * scale).collect();
+        let new_norm = l2_norm_f64(&scaled_head_norms)?;
+        if relative_l2_err(new_norm, target_l2_norm) > rel_tol {
+            return Err(SsmErrorCode::NormMismatch);
+        }
+        Ok(Mamba2LayerStateSpec {
+            layer_idx: layer.layer_idx,
+            num_heads: layer.num_heads,
+            head_dim: layer.head_dim,
+            state_dim: layer.state_dim,
+            dtype: layer.dtype,
+            values: Vec::new(),
+            per_head_l2_norms: Some(scaled_head_norms),
+            raw_tensor_sha256: layer.raw_tensor_sha256.clone(),
+        })
+    } else {
+        Err(SsmErrorCode::ShapeMismatch)
     }
+}
+
+/// Construct a deterministic, **per-head `(h)` norm-preserving** placebo control by applying
+/// a per-task seeded SplitMix64 within-head Fisher-Yates permutation + balanced sign-flip.
+///
+/// Shuffling strictly within each Mamba-2 head `(h)` breaks semantic alignment while
+/// preserving every head's decay-timescale L2 norm `‖S_p[h]‖_2 == ‖S_a[h]‖_2` as well as
+/// the full layer L2 norm.
+pub fn placebo_shuffle_snapshot(
+    snapshot: &Mamba2StateSnapshot,
+    seed: u64,
+) -> Result<Mamba2StateSnapshot, Vec<SsmErrorCode>> {
+    validate_ssm_snapshot(snapshot)?;
+    let task_seed = derive_task_placebo_seed(seed, &snapshot.episode_id);
+    let mut rng = SplitMix64::new(task_seed);
+    let mut shuffled_layers = Vec::with_capacity(snapshot.layers.len());
+
+    for layer in &snapshot.layers {
+        if !layer.values.is_empty() {
+            let Some(head_elems) = layer.elements_per_head() else {
+                return Err(vec![SsmErrorCode::CapacityExceeded]);
+            };
+            let mut vals = layer.values.clone();
+            let mut preserved_head_norms = Vec::with_capacity(layer.num_heads);
+
+            for h in 0..layer.num_heads {
+                let start = h.saturating_mul(head_elems);
+                let end = start.saturating_add(head_elems);
+                let Some(head_slice) = vals.get_mut(start..end) else {
+                    return Err(vec![SsmErrorCode::ShapeMismatch]);
+                };
+                let orig_head_norm = l2_norm_f64(head_slice).map_err(|e| vec![e])?;
+                let n = head_slice.len();
+                if n > 1 {
+                    for i in (1..n).rev() {
+                        let j = (rng.next_u64() as usize) % (i + 1);
+                        head_slice.swap(i, j);
+                    }
+                }
+                for (idx, v) in head_slice.iter_mut().enumerate() {
+                    let bit = (rng.next_u64() ^ (idx as u64)) & 1;
+                    if bit == 1 {
+                        *v = -*v;
+                    }
+                }
+                if orig_head_norm > SSM_NORM_EPS {
+                    let new_head_norm = l2_norm_f64(head_slice).map_err(|e| vec![e])?;
+                    if new_head_norm <= SSM_NORM_EPS {
+                        return Err(vec![SsmErrorCode::NormMismatch]);
+                    }
+                    let scale = orig_head_norm / new_head_norm;
+                    for v in head_slice.iter_mut() {
+                        *v *= scale;
+                    }
+                    let final_head_norm = l2_norm_f64(head_slice).map_err(|e| vec![e])?;
+                    if relative_l2_err(final_head_norm, orig_head_norm) > SSM_NORM_MATCH_TOL {
+                        return Err(vec![SsmErrorCode::NormMismatch]);
+                    }
+                    preserved_head_norms.push(final_head_norm);
+                } else {
+                    preserved_head_norms.push(0.0);
+                }
+            }
+
+            shuffled_layers.push(Mamba2LayerStateSpec {
+                layer_idx: layer.layer_idx,
+                num_heads: layer.num_heads,
+                head_dim: layer.head_dim,
+                state_dim: layer.state_dim,
+                dtype: layer.dtype,
+                values: vals,
+                per_head_l2_norms: if layer.per_head_l2_norms.is_some() {
+                    Some(preserved_head_norms)
+                } else {
+                    None
+                },
+                raw_tensor_sha256: None,
+            });
+        } else {
+            // Summary mode: per-head L2 norms are invariant under within-head permutation+sign-flip.
+            shuffled_layers.push(layer.clone());
+        }
+    }
+
     Ok(Mamba2StateSnapshot {
         snapshot_id: format!("{}-placebo-s{seed}", snapshot.snapshot_id),
         episode_id: snapshot.episode_id.clone(),
+        family_id: snapshot.family_id.clone(),
         model_digest: snapshot.model_digest.clone(),
         filler_tokens: snapshot.filler_tokens,
+        filler_corpus_sha256: snapshot.filler_corpus_sha256.clone(),
+        raw_tensor_sha256: None,
+        conv_state_sha256: snapshot.conv_state_sha256.clone(),
         layers: shuffled_layers,
     })
 }
 
-/// Validate a batch counterfactual swap schedule is a strict derangement (zero fixed points).
+/// Validate a batch counterfactual swap schedule is BOTH fixed-point-free (`orig[k] != swapped[k]`)
+/// AND an exact multiset bijection/permutation of `orig_episode_ids`.
 pub fn validate_counterfactual_derangement(
     orig_episode_ids: &[String],
     swapped_episode_ids: &[String],
@@ -1429,7 +1890,66 @@ pub fn validate_counterfactual_derangement(
             return Err(SsmErrorCode::CounterfactualFixedPoint);
         }
     }
+    let mut orig_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for id in orig_episode_ids {
+        *orig_counts.entry(id.as_str()).or_insert(0) += 1;
+    }
+    let mut swapped_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for id in swapped_episode_ids {
+        *swapped_counts.entry(id.as_str()).or_insert(0) += 1;
+    }
+    if orig_counts != swapped_counts {
+        return Err(SsmErrorCode::CounterfactualNotPermutation);
+    }
     Ok(())
+}
+
+/// Validate a counterfactual derangement with optional within-family stratification.
+///
+/// When `orig_family_ids` and `swapped_family_ids` are supplied, enforces:
+/// 1. Fixed-point-free (`orig_episode[k] != swapped_episode[k]`),
+/// 2. Exact episode multiset bijection (`E_SSM_COUNTERFACTUAL_NOT_PERMUTATION`),
+/// 3. Pairwise same-family stratification (`orig_family[k] == swapped_family[k]`,
+///    else `E_SSM_COUNTERFACTUAL_FAMILY_MISMATCH`),
+/// 4. Exact `(episode_id, family_id)` pair multiset bijection so swapped episodes cannot
+///    spoof family membership.
+pub fn validate_stratified_counterfactual_derangement(
+    orig_episode_ids: &[String],
+    swapped_episode_ids: &[String],
+    orig_family_ids: Option<&[String]>,
+    swapped_family_ids: Option<&[String]>,
+) -> Result<(), SsmErrorCode> {
+    validate_counterfactual_derangement(orig_episode_ids, swapped_episode_ids)?;
+    match (orig_family_ids, swapped_family_ids) {
+        (None, None) => Ok(()),
+        (Some(_), None) | (None, Some(_)) => Err(SsmErrorCode::ShapeMismatch),
+        (Some(orig_fams), Some(swapped_fams)) => {
+            if orig_fams.len() != orig_episode_ids.len()
+                || swapped_fams.len() != swapped_episode_ids.len()
+            {
+                return Err(SsmErrorCode::ShapeMismatch);
+            }
+            for (of, sf) in orig_fams.iter().zip(swapped_fams.iter()) {
+                if of.is_empty() || sf.is_empty() || of != sf {
+                    return Err(SsmErrorCode::CounterfactualFamilyMismatch);
+                }
+            }
+            let mut orig_pairs: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+            for (ep, fam) in orig_episode_ids.iter().zip(orig_fams.iter()) {
+                *orig_pairs.entry((ep.as_str(), fam.as_str())).or_insert(0) += 1;
+            }
+            let mut swapped_pairs: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+            for (ep, fam) in swapped_episode_ids.iter().zip(swapped_fams.iter()) {
+                *swapped_pairs
+                    .entry((ep.as_str(), fam.as_str()))
+                    .or_insert(0) += 1;
+            }
+            if orig_pairs != swapped_pairs {
+                return Err(SsmErrorCode::CounterfactualNotPermutation);
+            }
+            Ok(())
+        }
+    }
 }
 
 fn compute_ssm_receipt_digest(
@@ -1437,14 +1957,33 @@ fn compute_ssm_receipt_digest(
     verdict: SsmContractVerdict,
     error_codes: &[SsmErrorCode],
     total_wire_bytes: usize,
+    raw_tensor_sha256: Option<&str>,
 ) -> DigestRef {
     let mut s = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         req.request_id,
         req.arm.as_str(),
         finite_f64(req.alpha),
+        req.conv_state_policy.as_str(),
+        req.injection_point.as_str(),
+        req.receiver_snapshot.filler_tokens,
+        req.receiver_snapshot
+            .filler_corpus_sha256
+            .as_deref()
+            .unwrap_or(""),
         req.sender_snapshot.episode_id,
         req.receiver_snapshot.episode_id,
+        req.sender_snapshot.family_id.as_deref().unwrap_or(""),
+        req.receiver_snapshot.family_id.as_deref().unwrap_or(""),
+        raw_tensor_sha256.unwrap_or(""),
+        req.sender_snapshot
+            .conv_state_sha256
+            .as_deref()
+            .unwrap_or(""),
+        req.receiver_snapshot
+            .conv_state_sha256
+            .as_deref()
+            .unwrap_or(""),
         verdict.as_str(),
         total_wire_bytes,
     );
@@ -1455,9 +1994,93 @@ fn compute_ssm_receipt_digest(
     DigestRef::sha256(s.as_bytes())
 }
 
+fn resolve_request_raw_tensor_sha256(req: &SsmInjectionRequest) -> Option<String> {
+    if let Some(inj) = &req.injected_snapshot {
+        return resolve_snapshot_raw_sha256(inj);
+    }
+    match req.arm {
+        SsmInjectionArm::None => resolve_snapshot_raw_sha256(&req.receiver_snapshot),
+        SsmInjectionArm::ActiveTransfer
+        | SsmInjectionArm::PlaceboNormMatched
+        | SsmInjectionArm::CounterfactualSwap
+        | SsmInjectionArm::EqualBandwidthText
+        | SsmInjectionArm::BlendWithZeros => resolve_snapshot_raw_sha256(&req.sender_snapshot),
+    }
+}
+
+fn check_snapshot_layer_compatibility(
+    sender_by_layer: &BTreeMap<usize, &Mamba2LayerStateSpec>,
+    other_by_layer: &BTreeMap<usize, &Mamba2LayerStateSpec>,
+    errors: &mut Vec<SsmErrorCode>,
+) {
+    if sender_by_layer.len() != other_by_layer.len() {
+        push_unique(errors, SsmErrorCode::LayerSetMismatch);
+        return;
+    }
+    for (idx, sl) in sender_by_layer {
+        match other_by_layer.get(idx) {
+            None => push_unique(errors, SsmErrorCode::LayerSetMismatch),
+            Some(ol) => {
+                if sl.num_heads != ol.num_heads
+                    || sl.head_dim != ol.head_dim
+                    || sl.state_dim != ol.state_dim
+                {
+                    push_unique(errors, SsmErrorCode::ShapeMismatch);
+                }
+                // If both are dense, lengths must also match.
+                if !sl.values.is_empty()
+                    && !ol.values.is_empty()
+                    && sl.values.len() != ol.values.len()
+                {
+                    push_unique(errors, SsmErrorCode::ShapeMismatch);
+                }
+            }
+        }
+    }
+}
+
+fn build_rejected_ssm_receipt(
+    req: &SsmInjectionRequest,
+    errors: Vec<SsmErrorCode>,
+    total_wire_bytes: usize,
+    raw_tensor_sha256: Option<String>,
+    detail: &str,
+) -> SsmInjectionReceipt {
+    let verdict = SsmContractVerdict::Rejected;
+    let receipt_digest = compute_ssm_receipt_digest(
+        req,
+        verdict,
+        &errors,
+        total_wire_bytes,
+        raw_tensor_sha256.as_deref(),
+    );
+    SsmInjectionReceipt {
+        request_id: req.request_id.clone(),
+        arm: req.arm,
+        alpha: req.alpha,
+        conv_state_policy: req.conv_state_policy,
+        injection_point: req.injection_point,
+        filler_tokens: req.receiver_snapshot.filler_tokens,
+        filler_corpus_sha256: req.receiver_snapshot.filler_corpus_sha256.clone(),
+        raw_tensor_sha256,
+        verdict,
+        total_wire_bytes,
+        max_wire_bytes: req.max_wire_bytes,
+        max_norm_match_abs_err: 0.0,
+        max_norm_match_rel_err: 0.0,
+        max_head_norm_match_rel_err: 0.0,
+        mean_sender_vs_injected_cosine: 0.0,
+        layer_metrics: Vec::new(),
+        error_codes: errors,
+        detail: detail.into(),
+        receipt_digest,
+    }
+}
+
 /// Validate and execute a Mamba-2 SSM-state transfer under the specified control arm.
 pub fn execute_ssm_injection(req: &SsmInjectionRequest) -> SsmInjectionReceipt {
     let mut errors = Vec::new();
+    let effective_raw_sha = resolve_request_raw_tensor_sha256(req);
 
     if !req.alpha.is_finite() || req.alpha < 0.0 || req.alpha > SSM_MAX_ALPHA {
         push_unique(&mut errors, SsmErrorCode::ExcessiveInjectionGain);
@@ -1467,23 +2090,85 @@ pub fn execute_ssm_injection(req: &SsmInjectionRequest) -> SsmInjectionReceipt {
             push_unique(&mut errors, SsmErrorCode::NormMismatch);
         }
     }
-    if let Err(sender_errs) = validate_ssm_snapshot(&req.sender_snapshot) {
+    if let Some(rel_tol) = req.norm_rel_tol_override {
+        if !rel_tol.is_finite() || rel_tol <= 0.0 {
+            push_unique(&mut errors, SsmErrorCode::NormMismatch);
+        }
+    }
+
+    // Incoming Scout sender state MUST NEVER be zero-norm (even at t=0).
+    let sender_opts = SnapshotValidationOptions {
+        allow_zero_norm: false,
+        strict_digest: req.strict_digest,
+    };
+    if let Err(sender_errs) = validate_ssm_snapshot_with_options(&req.sender_snapshot, sender_opts)
+    {
         for e in sender_errs {
             push_unique(&mut errors, e);
         }
     }
-    if let Err(recv_errs) = validate_ssm_snapshot(&req.receiver_snapshot) {
+
+    // Receiver initial state MAY be zero-norm iff injection_point == PrePrefillT0.
+    let recv_opts = SnapshotValidationOptions {
+        allow_zero_norm: req.injection_point == SsmInjectionPoint::PrePrefillT0,
+        strict_digest: req.strict_digest,
+    };
+    if let Err(recv_errs) = validate_ssm_snapshot_with_options(&req.receiver_snapshot, recv_opts) {
         for e in recv_errs {
             push_unique(&mut errors, e);
         }
     }
-    if req.arm == SsmInjectionArm::CounterfactualSwap
-        && req.sender_snapshot.episode_id == req.receiver_snapshot.episode_id
-    {
-        push_unique(&mut errors, SsmErrorCode::CounterfactualFixedPoint);
+
+    if let Some(inj) = &req.injected_snapshot {
+        let inj_opts = SnapshotValidationOptions {
+            allow_zero_norm: matches!(
+                req.arm,
+                SsmInjectionArm::None
+                    | SsmInjectionArm::BlendWithZeros
+                    | SsmInjectionArm::EqualBandwidthText
+            ),
+            strict_digest: req.strict_digest,
+        };
+        if let Err(inj_errs) = validate_ssm_snapshot_with_options(inj, inj_opts) {
+            for e in inj_errs {
+                push_unique(&mut errors, e);
+            }
+        }
+        // In placebo mode with raw engine tensor digests, reject unshuffled identical bytes.
+        if req.arm == SsmInjectionArm::PlaceboNormMatched {
+            if let (Some(s_sha), Some(i_sha)) = (
+                resolve_snapshot_raw_sha256(&req.sender_snapshot),
+                resolve_snapshot_raw_sha256(inj),
+            ) {
+                if s_sha == i_sha {
+                    push_unique(&mut errors, SsmErrorCode::InvalidDigest);
+                }
+            }
+        }
     }
 
-    // Verify exact matching layer sets and tensor shapes between sender and receiver.
+    if req.arm == SsmInjectionArm::CounterfactualSwap {
+        if req.sender_snapshot.episode_id == req.receiver_snapshot.episode_id {
+            push_unique(&mut errors, SsmErrorCode::CounterfactualFixedPoint);
+        }
+        match (
+            req.sender_snapshot.family_id.as_deref(),
+            req.receiver_snapshot.family_id.as_deref(),
+        ) {
+            (Some(sf), Some(rf)) => {
+                if sf.is_empty() || rf.is_empty() || sf != rf {
+                    push_unique(&mut errors, SsmErrorCode::CounterfactualFamilyMismatch);
+                }
+            }
+            _ => {
+                if req.require_same_family_counterfactual {
+                    push_unique(&mut errors, SsmErrorCode::CounterfactualFamilyMismatch);
+                }
+            }
+        }
+    }
+
+    // Verify exact matching layer sets and tensor shapes between sender, receiver, and optional injected snapshot.
     let mut sender_by_layer: BTreeMap<usize, &Mamba2LayerStateSpec> = BTreeMap::new();
     for l in &req.sender_snapshot.layers {
         sender_by_layer.insert(l.layer_idx, l);
@@ -1492,69 +2177,50 @@ pub fn execute_ssm_injection(req: &SsmInjectionRequest) -> SsmInjectionReceipt {
     for l in &req.receiver_snapshot.layers {
         recv_by_layer.insert(l.layer_idx, l);
     }
+    check_snapshot_layer_compatibility(&sender_by_layer, &recv_by_layer, &mut errors);
 
-    if sender_by_layer.len() != recv_by_layer.len() {
-        push_unique(&mut errors, SsmErrorCode::LayerSetMismatch);
-    } else {
-        for (idx, sl) in &sender_by_layer {
-            match recv_by_layer.get(idx) {
-                None => push_unique(&mut errors, SsmErrorCode::LayerSetMismatch),
-                Some(rl) => {
-                    if sl.num_heads != rl.num_heads
-                        || sl.head_dim != rl.head_dim
-                        || sl.state_dim != rl.state_dim
-                        || sl.values.len() != rl.values.len()
-                    {
-                        push_unique(&mut errors, SsmErrorCode::ShapeMismatch);
-                    }
-                }
-            }
+    if let Some(inj) = &req.injected_snapshot {
+        let mut inj_by_layer: BTreeMap<usize, &Mamba2LayerStateSpec> = BTreeMap::new();
+        for l in &inj.layers {
+            inj_by_layer.insert(l.layer_idx, l);
         }
+        check_snapshot_layer_compatibility(&sender_by_layer, &inj_by_layer, &mut errors);
     }
 
     if !errors.is_empty() {
-        let verdict = SsmContractVerdict::Rejected;
-        return SsmInjectionReceipt {
-            request_id: req.request_id.clone(),
-            arm: req.arm,
-            alpha: req.alpha,
-            filler_tokens: req.receiver_snapshot.filler_tokens,
-            verdict,
-            total_wire_bytes: 0,
-            max_norm_match_abs_err: 0.0,
-            mean_sender_vs_injected_cosine: 0.0,
-            layer_metrics: Vec::new(),
-            receipt_digest: compute_ssm_receipt_digest(req, verdict, &errors, 0),
-            error_codes: errors,
-            detail: "Mamba-2 SSM-state injection rejected by fail-closed contract checks".into(),
-        };
+        return build_rejected_ssm_receipt(
+            req,
+            errors,
+            0,
+            effective_raw_sha,
+            "Mamba-2 SSM-state injection rejected by fail-closed contract checks",
+        );
     }
 
     // Prepare effective incoming state according to the exhaustive SsmInjectionArm enum.
-    let prepared_incoming: Mamba2StateSnapshot = match req.arm {
-        SsmInjectionArm::None => req.receiver_snapshot.clone(),
-        SsmInjectionArm::ActiveTransfer | SsmInjectionArm::CounterfactualSwap => {
-            req.sender_snapshot.clone()
-        }
-        SsmInjectionArm::PlaceboNormMatched => {
-            match placebo_shuffle_snapshot(&req.sender_snapshot, req.placebo_seed) {
-                Ok(snap) => snap,
-                Err(errs) => {
-                    let verdict = SsmContractVerdict::Rejected;
-                    return SsmInjectionReceipt {
-                        request_id: req.request_id.clone(),
-                        arm: req.arm,
-                        alpha: req.alpha,
-                        filler_tokens: req.receiver_snapshot.filler_tokens,
-                        verdict,
-                        total_wire_bytes: 0,
-                        max_norm_match_abs_err: 0.0,
-                        mean_sender_vs_injected_cosine: 0.0,
-                        layer_metrics: Vec::new(),
-                        receipt_digest: compute_ssm_receipt_digest(req, verdict, &errs, 0),
-                        error_codes: errs,
-                        detail: "failed to construct norm-matched placebo snapshot".into(),
-                    };
+    let has_external_injected = req.injected_snapshot.is_some();
+    let prepared_incoming: Mamba2StateSnapshot = if let Some(inj) = &req.injected_snapshot {
+        inj.clone()
+    } else {
+        match req.arm {
+            SsmInjectionArm::None
+            | SsmInjectionArm::EqualBandwidthText
+            | SsmInjectionArm::BlendWithZeros => req.receiver_snapshot.clone(),
+            SsmInjectionArm::ActiveTransfer | SsmInjectionArm::CounterfactualSwap => {
+                req.sender_snapshot.clone()
+            }
+            SsmInjectionArm::PlaceboNormMatched => {
+                match placebo_shuffle_snapshot(&req.sender_snapshot, req.placebo_seed) {
+                    Ok(snap) => snap,
+                    Err(errs) => {
+                        return build_rejected_ssm_receipt(
+                            req,
+                            errs,
+                            0,
+                            effective_raw_sha,
+                            "failed to construct per-head norm-matched placebo snapshot",
+                        );
+                    }
                 }
             }
         }
@@ -1566,8 +2232,10 @@ pub fn execute_ssm_injection(req: &SsmInjectionRequest) -> SsmInjectionReceipt {
     }
 
     let mut metrics = Vec::with_capacity(sender_by_layer.len());
-    let mut total_wire_bytes = 0usize;
-    let mut max_norm_err = 0.0_f64;
+    let mut sum_layer_wire_bytes = 0usize;
+    let mut max_norm_abs_err = 0.0_f64;
+    let mut max_norm_rel_err = 0.0_f64;
+    let mut max_head_norm_rel_err = 0.0_f64;
     let mut sum_cos = 0.0_f64;
 
     for (layer_idx, sender_l) in &sender_by_layer {
@@ -1579,14 +2247,21 @@ pub fn execute_ssm_injection(req: &SsmInjectionRequest) -> SsmInjectionReceipt {
             break;
         };
 
-        let sender_norm = match l2_norm_f64(&sender_l.values) {
+        let sender_head_norms = match sender_l.head_l2_norms() {
+            Ok(h) => h,
+            Err(e) => {
+                push_unique(&mut errors, e);
+                break;
+            }
+        };
+        let sender_norm = match sender_l.layer_l2_norm() {
             Ok(n) => n,
             Err(e) => {
                 push_unique(&mut errors, e);
                 break;
             }
         };
-        let recv_pre_norm = match l2_norm_f64(&recv_l.values) {
+        let recv_pre_norm = match recv_l.layer_l2_norm() {
             Ok(n) => n,
             Err(e) => {
                 push_unique(&mut errors, e);
@@ -1595,94 +2270,243 @@ pub fn execute_ssm_injection(req: &SsmInjectionRequest) -> SsmInjectionReceipt {
         };
 
         let target_norm = req.target_norm_override.unwrap_or(sender_norm);
+        let head_scale = if sender_norm > SSM_NORM_EPS {
+            target_norm / sender_norm
+        } else {
+            1.0
+        };
+        let target_head_norms: Vec<f64> = sender_head_norms
+            .iter()
+            .map(|&hn| hn * head_scale)
+            .collect();
+        let rel_tol = req
+            .norm_rel_tol_override
+            .unwrap_or_else(|| inc_raw.dtype.default_rel_norm_tol());
+
         let inc_matched = match req.arm {
-            SsmInjectionArm::None => (*recv_l).clone(),
+            SsmInjectionArm::None
+            | SsmInjectionArm::EqualBandwidthText
+            | SsmInjectionArm::BlendWithZeros => (*recv_l).clone(),
             SsmInjectionArm::ActiveTransfer
             | SsmInjectionArm::PlaceboNormMatched
-            | SsmInjectionArm::CounterfactualSwap => match norm_match_layer(inc_raw, target_norm) {
-                Ok(m) => m,
-                Err(e) => {
-                    push_unique(&mut errors, e);
+            | SsmInjectionArm::CounterfactualSwap => {
+                if has_external_injected {
+                    // Validate engine-produced post-cast tensor as-is without rescaling away drift.
+                    (*inc_raw).clone()
+                } else {
+                    match norm_match_layer(inc_raw, target_norm) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            push_unique(&mut errors, e);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+
+        let elem_count = inc_matched
+            .expected_elements()
+            .unwrap_or(inc_matched.values.len());
+
+        let (inc_norm, norm_abs_err, norm_rel_err, layer_max_head_rel_err) = match req.arm {
+            SsmInjectionArm::None => (recv_pre_norm, 0.0, 0.0, 0.0),
+            SsmInjectionArm::EqualBandwidthText | SsmInjectionArm::BlendWithZeros => {
+                (0.0, 0.0, 0.0, 0.0)
+            }
+            SsmInjectionArm::ActiveTransfer
+            | SsmInjectionArm::PlaceboNormMatched
+            | SsmInjectionArm::CounterfactualSwap => {
+                let inc_n = match inc_matched.layer_l2_norm() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        push_unique(&mut errors, e);
+                        break;
+                    }
+                };
+                let inc_heads = match inc_matched.head_l2_norms() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        push_unique(&mut errors, e);
+                        break;
+                    }
+                };
+                if inc_heads.len() != target_head_norms.len() {
+                    push_unique(&mut errors, SsmErrorCode::ShapeMismatch);
                     break;
                 }
-            },
-        };
-
-        let inc_norm = match l2_norm_f64(&inc_matched.values) {
-            Ok(n) => n,
-            Err(e) => {
-                push_unique(&mut errors, e);
-                break;
+                let abs_e = (inc_n - target_norm).abs();
+                let rel_e = relative_l2_err(inc_n, target_norm);
+                let mut head_rel_e = 0.0_f64;
+                for (&ih, &th) in inc_heads.iter().zip(target_head_norms.iter()) {
+                    let e = relative_l2_err(ih, th);
+                    if e > head_rel_e {
+                        head_rel_e = e;
+                    }
+                }
+                if rel_e > rel_tol || head_rel_e > rel_tol {
+                    push_unique(&mut errors, SsmErrorCode::NormMismatch);
+                    break;
+                }
+                (inc_n, abs_e, rel_e, head_rel_e)
             }
         };
 
-        let norm_err = match req.arm {
-            SsmInjectionArm::None => 0.0,
-            SsmInjectionArm::ActiveTransfer
-            | SsmInjectionArm::PlaceboNormMatched
-            | SsmInjectionArm::CounterfactualSwap => (inc_norm - target_norm).abs(),
-        };
-        if norm_err > SSM_NORM_MATCH_TOL {
-            push_unique(&mut errors, SsmErrorCode::NormMismatch);
-            break;
+        if norm_abs_err > max_norm_abs_err {
+            max_norm_abs_err = norm_abs_err;
         }
-        if norm_err > max_norm_err {
-            max_norm_err = norm_err;
+        if norm_rel_err > max_norm_rel_err {
+            max_norm_rel_err = norm_rel_err;
+        }
+        if layer_max_head_rel_err > max_head_norm_rel_err {
+            max_head_norm_rel_err = layer_max_head_rel_err;
         }
 
-        let effective_alpha = match req.arm {
-            SsmInjectionArm::None => 0.0,
+        let recv_post_norm = match req.arm {
+            SsmInjectionArm::None | SsmInjectionArm::EqualBandwidthText => recv_pre_norm,
+            SsmInjectionArm::BlendWithZeros => {
+                if !recv_l.values.is_empty() {
+                    let scaled: Vec<f64> = recv_l
+                        .values
+                        .iter()
+                        .map(|&r| (1.0 - req.alpha) * r)
+                        .collect();
+                    match l2_norm_f64(&scaled) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            push_unique(&mut errors, e);
+                            break;
+                        }
+                    }
+                } else {
+                    (1.0 - req.alpha) * recv_pre_norm
+                }
+            }
             SsmInjectionArm::ActiveTransfer
             | SsmInjectionArm::PlaceboNormMatched
-            | SsmInjectionArm::CounterfactualSwap => req.alpha,
-        };
-        let blended: Vec<f64> = recv_l
-            .values
-            .iter()
-            .zip(inc_matched.values.iter())
-            .map(|(&r, &i)| (1.0 - effective_alpha) * r + effective_alpha * i)
-            .collect();
-        let recv_post_norm = match l2_norm_f64(&blended) {
-            Ok(n) => n,
-            Err(e) => {
-                push_unique(&mut errors, e);
-                break;
+            | SsmInjectionArm::CounterfactualSwap => {
+                if !recv_l.values.is_empty() && !inc_matched.values.is_empty() {
+                    let blended: Vec<f64> = recv_l
+                        .values
+                        .iter()
+                        .zip(inc_matched.values.iter())
+                        .map(|(&r, &i)| (1.0 - req.alpha) * r + req.alpha * i)
+                        .collect();
+                    match l2_norm_f64(&blended) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            push_unique(&mut errors, e);
+                            break;
+                        }
+                    }
+                } else if req.injection_point == SsmInjectionPoint::PrePrefillT0
+                    && recv_pre_norm <= SSM_NORM_EPS
+                {
+                    req.alpha * inc_norm
+                } else {
+                    ((1.0 - req.alpha) * recv_pre_norm).hypot(req.alpha * inc_norm)
+                }
             }
         };
 
-        let cos = match cosine_f64(&sender_l.values, &inc_matched.values) {
-            Ok(c) => c,
-            Err(e) => {
-                push_unique(&mut errors, e);
-                break;
+        let cos = match req.arm {
+            SsmInjectionArm::EqualBandwidthText | SsmInjectionArm::BlendWithZeros => 0.0,
+            SsmInjectionArm::None
+            | SsmInjectionArm::ActiveTransfer
+            | SsmInjectionArm::PlaceboNormMatched
+            | SsmInjectionArm::CounterfactualSwap => {
+                if !sender_l.values.is_empty() && !inc_matched.values.is_empty() {
+                    match cosine_f64(&sender_l.values, &inc_matched.values) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            push_unique(&mut errors, e);
+                            break;
+                        }
+                    }
+                } else if req.arm == SsmInjectionArm::ActiveTransfer && !has_external_injected {
+                    1.0
+                } else {
+                    0.0
+                }
             }
         };
         sum_cos += cos;
 
-        let wire_bytes = match req.arm {
-            SsmInjectionArm::None => 0,
+        let layer_wire_bytes = match req.arm {
+            SsmInjectionArm::None
+            | SsmInjectionArm::EqualBandwidthText
+            | SsmInjectionArm::BlendWithZeros => 0,
             SsmInjectionArm::ActiveTransfer
             | SsmInjectionArm::PlaceboNormMatched
             | SsmInjectionArm::CounterfactualSwap => inc_matched.wire_bytes(),
         };
-        total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+        sum_layer_wire_bytes = sum_layer_wire_bytes.saturating_add(layer_wire_bytes);
+
+        let layer_raw_sha = match req.arm {
+            SsmInjectionArm::None => recv_l.raw_tensor_sha256.clone(),
+            SsmInjectionArm::EqualBandwidthText | SsmInjectionArm::BlendWithZeros => None,
+            SsmInjectionArm::ActiveTransfer
+            | SsmInjectionArm::PlaceboNormMatched
+            | SsmInjectionArm::CounterfactualSwap => inc_matched.raw_tensor_sha256.clone(),
+        };
+
+        let injected_state_digest = match req.arm {
+            SsmInjectionArm::BlendWithZeros => DigestRef::sha256(
+                format!(
+                    "blend-with-zeros|layer={layer_idx}|dtype={}|n={elem_count}|alpha={}",
+                    inc_matched.dtype.as_str(),
+                    finite_f64(req.alpha)
+                )
+                .as_bytes(),
+            ),
+            SsmInjectionArm::EqualBandwidthText => DigestRef::sha256(
+                format!(
+                    "equal-bandwidth-text|layer={layer_idx}|dtype={}|n={elem_count}",
+                    inc_matched.dtype.as_str()
+                )
+                .as_bytes(),
+            ),
+            SsmInjectionArm::None
+            | SsmInjectionArm::ActiveTransfer
+            | SsmInjectionArm::PlaceboNormMatched
+            | SsmInjectionArm::CounterfactualSwap => {
+                if !inc_matched.values.is_empty() {
+                    layer_values_digest(*layer_idx, inc_matched.dtype, &inc_matched.values)
+                } else {
+                    let hnorms = inc_matched.head_l2_norms().unwrap_or_default();
+                    layer_summary_digest(
+                        *layer_idx,
+                        inc_matched.dtype,
+                        elem_count,
+                        &hnorms,
+                        layer_raw_sha.as_deref(),
+                    )
+                }
+            }
+        };
 
         metrics.push(SsmLayerInjectionMetrics {
             layer_idx: *layer_idx,
-            element_count: inc_matched.values.len(),
-            wire_bytes,
+            element_count: elem_count,
+            wire_bytes: layer_wire_bytes,
             sender_l2_norm: sender_norm,
             injected_l2_norm: inc_norm,
             receiver_pre_l2_norm: recv_pre_norm,
             receiver_post_l2_norm: recv_post_norm,
-            norm_match_abs_err: norm_err,
+            norm_match_abs_err: norm_abs_err,
+            norm_match_rel_err: norm_rel_err,
+            max_head_norm_match_rel_err: layer_max_head_rel_err,
             sender_vs_injected_cosine: cos,
-            injected_state_digest: layer_values_digest(
-                *layer_idx,
-                inc_matched.dtype,
-                &inc_matched.values,
-            ),
+            raw_tensor_sha256: layer_raw_sha,
+            injected_state_digest,
         });
+    }
+
+    let total_wire_bytes = req.wire_bytes_override.unwrap_or(sum_layer_wire_bytes);
+    if let Some(max_bytes) = req.max_wire_bytes {
+        if total_wire_bytes > max_bytes {
+            push_unique(&mut errors, SsmErrorCode::WireBudgetExceeded);
+        }
     }
 
     let verdict = if errors.is_empty() {
@@ -1697,28 +2521,48 @@ pub fn execute_ssm_injection(req: &SsmInjectionRequest) -> SsmInjectionReceipt {
     };
     let detail = match verdict {
         SsmContractVerdict::Valid => format!(
-            "validated {} Mamba-2 layer(s) under arm={} (wire_bytes={}, max_norm_err={})",
+            "validated {} Mamba-2 layer(s) under arm={} (conv_policy={}, point={}, wire_bytes={}, max_rel_err={}, max_head_rel_err={})",
             metrics.len(),
             req.arm.as_str(),
+            req.conv_state_policy.as_str(),
+            req.injection_point.as_str(),
             total_wire_bytes,
-            finite_f64(max_norm_err)
+            finite_f64(max_norm_rel_err),
+            finite_f64(max_head_norm_rel_err)
         ),
-        SsmContractVerdict::Rejected => "SSM-state norm-matching or injection failed".into(),
+        SsmContractVerdict::Rejected => {
+            "SSM-state norm-matching, wire-budget, digest, or injection check failed".into()
+        }
     };
+
+    let receipt_digest = compute_ssm_receipt_digest(
+        req,
+        verdict,
+        &errors,
+        total_wire_bytes,
+        effective_raw_sha.as_deref(),
+    );
 
     SsmInjectionReceipt {
         request_id: req.request_id.clone(),
         arm: req.arm,
         alpha: req.alpha,
+        conv_state_policy: req.conv_state_policy,
+        injection_point: req.injection_point,
         filler_tokens: req.receiver_snapshot.filler_tokens,
+        filler_corpus_sha256: req.receiver_snapshot.filler_corpus_sha256.clone(),
+        raw_tensor_sha256: effective_raw_sha,
         verdict,
         total_wire_bytes,
-        max_norm_match_abs_err: max_norm_err,
+        max_wire_bytes: req.max_wire_bytes,
+        max_norm_match_abs_err: max_norm_abs_err,
+        max_norm_match_rel_err: max_norm_rel_err,
+        max_head_norm_match_rel_err: max_head_norm_rel_err,
         mean_sender_vs_injected_cosine: mean_cos,
         layer_metrics: metrics,
-        receipt_digest: compute_ssm_receipt_digest(req, verdict, &errors, total_wire_bytes),
         error_codes: errors,
         detail,
+        receipt_digest,
     }
 }
 
@@ -1754,8 +2598,12 @@ fn synthetic_mamba_layer(layer_idx: usize, seed: u64) -> Mamba2LayerStateSpec {
     let head_dim = 4;
     let state_dim = 4;
     let mut values = Vec::with_capacity(num_heads * head_dim * state_dim);
-    for _ in 0..(num_heads * head_dim * state_dim) {
-        values.push(rng.next_f64_signed());
+    for h in 0..num_heads {
+        // Deliberately give Mamba-2 heads heterogeneous scales (matching real slow/fast decay heads).
+        let head_scale = 0.25 + (h as f64) * 1.25;
+        for _ in 0..(head_dim * state_dim) {
+            values.push(rng.next_f64_signed() * head_scale);
+        }
     }
     Mamba2LayerStateSpec {
         layer_idx,
@@ -1764,6 +2612,8 @@ fn synthetic_mamba_layer(layer_idx: usize, seed: u64) -> Mamba2LayerStateSpec {
         state_dim,
         dtype: SsmDtype::Fp16,
         values,
+        per_head_l2_norms: None,
+        raw_tensor_sha256: None,
     }
 }
 
@@ -1774,11 +2624,27 @@ fn synthetic_snapshot(
     filler_tokens: usize,
     seed: u64,
 ) -> Mamba2StateSnapshot {
+    let filler_corpus_sha256 = if filler_tokens > 0 {
+        Some(sha256_hex(
+            format!("nemotron-filler-corpus:v1:f={filler_tokens}").as_bytes(),
+        ))
+    } else {
+        None
+    };
     Mamba2StateSnapshot {
         snapshot_id: snapshot_id.into(),
         episode_id: episode_id.into(),
-        model_digest: "sha256:nemotron-3.5-lightning-30b-a3b-bf16-pinned".into(),
+        family_id: Some("p3_arith_norm".into()),
+        model_digest: format!(
+            "sha256:{}",
+            sha256_hex(b"nemotron-3.5-lightning-30b-a3b-bf16-fixture")
+        ),
         filler_tokens,
+        filler_corpus_sha256,
+        raw_tensor_sha256: Some(sha256_hex(
+            format!("raw-ssm-tensor:{snapshot_id}:{episode_id}:{seed}").as_bytes(),
+        )),
+        conv_state_sha256: Some(sha256_hex(b"conv-state-zeroed-v1")),
         layers: layers
             .iter()
             .map(|&idx| synthetic_mamba_layer(idx, seed))
@@ -1991,8 +2857,16 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.5,
             placebo_seed: 42,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
             sender_snapshot: sender_ep1.clone(),
             receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
         }),
         execute_ssm_injection(&SsmInjectionRequest {
             request_id: "ssm-arm-active".into(),
@@ -2000,8 +2874,16 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.5,
             placebo_seed: 42,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
             sender_snapshot: sender_ep1.clone(),
             receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
         }),
         execute_ssm_injection(&SsmInjectionRequest {
             request_id: "ssm-arm-placebo-norm-matched".into(),
@@ -2009,8 +2891,16 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.5,
             placebo_seed: 42,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
             sender_snapshot: sender_ep1.clone(),
             receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
         }),
         execute_ssm_injection(&SsmInjectionRequest {
             request_id: "ssm-arm-counterfactual-swap".into(),
@@ -2018,8 +2908,50 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.5,
             placebo_seed: 42,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: true,
             sender_snapshot: sender_ep2.clone(),
             receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
+        }),
+        execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "ssm-arm-equal-bandwidth-text".into(),
+            arm: SsmInjectionArm::EqualBandwidthText,
+            alpha: 0.0,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: Some(256),
+            wire_bytes_override: Some(192),
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender_ep1.clone(),
+            receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
+        }),
+        execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "ssm-arm-blend-with-zeros".into(),
+            arm: SsmInjectionArm::BlendWithZeros,
+            alpha: 0.5,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender_ep1.clone(),
+            receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
         }),
     ];
 
@@ -2038,12 +2970,20 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.35,
             placebo_seed: 77,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
             sender_snapshot: sender_ep1.clone(),
             receiver_snapshot: recv_f,
+            injected_snapshot: None,
         }));
     }
 
-    // 10 executable fail-closed negative controls verifying exact E_* error codes.
+    // 15 executable fail-closed negative controls verifying exact E_* error codes.
     let mut negative_controls = Vec::new();
 
     // NC1: Spark r32 8x continuous batching regression (14/24 -> 9/24) rejected with E_JITTER_PASS_RATE_DROP
@@ -2210,8 +3150,16 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.5,
             placebo_seed: 1,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: false,
+            require_same_family_counterfactual: false,
             sender_snapshot: bad_snap.clone(),
             receiver_snapshot: bad_snap,
+            injected_snapshot: None,
         });
         let codes: Vec<String> = rec
             .error_codes
@@ -2240,8 +3188,16 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.5,
             placebo_seed: 1,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: false,
+            require_same_family_counterfactual: false,
             sender_snapshot: sender_ep1.clone(),
             receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
         });
         let codes: Vec<String> = rec
             .error_codes
@@ -2270,8 +3226,16 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 1.5,
             placebo_seed: 1,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: false,
+            require_same_family_counterfactual: false,
             sender_snapshot: sender_ep1.clone(),
             receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
         });
         let codes: Vec<String> = rec
             .error_codes
@@ -2293,7 +3257,7 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
 
     // NC10: Non-finite (NaN) SSM state rejected
     {
-        let mut bad_sender = sender_ep1;
+        let mut bad_sender = sender_ep1.clone();
         if let Some(first_layer) = bad_sender.layers.first_mut() {
             if let Some(v0) = first_layer.values.first_mut() {
                 *v0 = f64::NAN;
@@ -2305,8 +3269,16 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
             alpha: 0.5,
             placebo_seed: 1,
             target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: false,
+            require_same_family_counterfactual: false,
             sender_snapshot: bad_sender,
-            receiver_snapshot: recv_ep1,
+            receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
         });
         let codes: Vec<String> = rec
             .error_codes
@@ -2323,6 +3295,199 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
                 OutcomeStatus::Accepted
             },
             detail: "NaN element in sender Mamba-2 state fails closed".into(),
+        });
+    }
+
+    // NC11: Fixed-point-free counterfactual schedule that is NOT a bijection rejected
+    {
+        let err = validate_counterfactual_derangement(
+            &["e1".into(), "e2".into(), "e3".into()],
+            &["e2".into(), "e3".into(), "e2".into()],
+        );
+        let codes: Vec<String> = match err {
+            Err(c) => vec![c.as_str().to_string()],
+            Ok(()) => Vec::new(),
+        };
+        negative_controls.push(NegativeControlResult {
+            case_id: "nc11_ssm_counterfactual_not_permutation".into(),
+            expected_error_code: SsmErrorCode::CounterfactualNotPermutation.as_str().into(),
+            observed_error_codes: codes,
+            outcome: if err.is_err() {
+                OutcomeStatus::Invalid
+            } else {
+                OutcomeStatus::Accepted
+            },
+            detail:
+                "non-bijective counterfactual donor schedule rejected even with zero fixed points"
+                    .into(),
+        });
+    }
+
+    // NC12: Cross-family counterfactual swap rejected when family_id differs
+    {
+        let mut other_fam_sender = sender_ep2;
+        other_fam_sender.family_id = Some("p3_bit_mask".into());
+        let rec = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "nc12-cf-family-mismatch".into(),
+            arm: SsmInjectionArm::CounterfactualSwap,
+            alpha: 0.5,
+            placebo_seed: 1,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: true,
+            sender_snapshot: other_fam_sender,
+            receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
+        });
+        let codes: Vec<String> = rec
+            .error_codes
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
+        negative_controls.push(NegativeControlResult {
+            case_id: "nc12_ssm_counterfactual_family_mismatch".into(),
+            expected_error_code: SsmErrorCode::CounterfactualFamilyMismatch.as_str().into(),
+            observed_error_codes: codes,
+            outcome: if !rec.verdict.is_valid() {
+                OutcomeStatus::Invalid
+            } else {
+                OutcomeStatus::Accepted
+            },
+            detail:
+                "cross-family counterfactual swap fails closed under same-family stratification"
+                    .into(),
+        });
+    }
+
+    // NC13: Placeholder model_digest rejected in strict_digest mode
+    {
+        let mut bad_digest_sender = sender_ep1.clone();
+        bad_digest_sender.model_digest = "sha256:nemotron-3.5-lightning-30b-a3b-bf16".into();
+        let rec = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "nc13-placeholder-model-digest".into(),
+            arm: SsmInjectionArm::ActiveTransfer,
+            alpha: 0.5,
+            placebo_seed: 1,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: bad_digest_sender,
+            receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
+        });
+        let codes: Vec<String> = rec
+            .error_codes
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
+        negative_controls.push(NegativeControlResult {
+            case_id: "nc13_ssm_placeholder_model_digest_strict".into(),
+            expected_error_code: SsmErrorCode::InvalidDigest.as_str().into(),
+            observed_error_codes: codes,
+            outcome: if !rec.verdict.is_valid() {
+                OutcomeStatus::Invalid
+            } else {
+                OutcomeStatus::Accepted
+            },
+            detail: "placeholder model_digest rejected in strict_digest mode".into(),
+        });
+    }
+
+    // NC14: Wire-budget parity cap exceeded rejected
+    {
+        let rec = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "nc14-wire-budget-exceeded".into(),
+            arm: SsmInjectionArm::ActiveTransfer,
+            alpha: 0.5,
+            placebo_seed: 1,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: Some(256),
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender_ep1.clone(),
+            receiver_snapshot: recv_ep1.clone(),
+            injected_snapshot: None,
+        });
+        let codes: Vec<String> = rec
+            .error_codes
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
+        negative_controls.push(NegativeControlResult {
+            case_id: "nc14_ssm_wire_budget_exceeded".into(),
+            expected_error_code: SsmErrorCode::WireBudgetExceeded.as_str().into(),
+            observed_error_codes: codes,
+            outcome: if !rec.verdict.is_valid() {
+                OutcomeStatus::Invalid
+            } else {
+                OutcomeStatus::Accepted
+            },
+            detail: "uncompressed SSM transfer exceeding 256-byte wire parity budget fails closed"
+                .into(),
+        });
+    }
+
+    // NC15: Zero-norm incoming Scout sender still rejected even at PrePrefillT0
+    {
+        let mut zero_sender = sender_ep1;
+        for layer in &mut zero_sender.layers {
+            for v in &mut layer.values {
+                *v = 0.0;
+            }
+        }
+        let mut zero_recv = recv_ep1;
+        for layer in &mut zero_recv.layers {
+            for v in &mut layer.values {
+                *v = 0.0;
+            }
+        }
+        let rec = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "nc15-zero-scout-at-t0".into(),
+            arm: SsmInjectionArm::ActiveTransfer,
+            alpha: 1.0,
+            placebo_seed: 1,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: zero_sender,
+            receiver_snapshot: zero_recv,
+            injected_snapshot: None,
+        });
+        let codes: Vec<String> = rec
+            .error_codes
+            .iter()
+            .map(|c| c.as_str().to_string())
+            .collect();
+        negative_controls.push(NegativeControlResult {
+            case_id: "nc15_ssm_zero_norm_scout_rejected_at_t0".into(),
+            expected_error_code: SsmErrorCode::ZeroNormState.as_str().into(),
+            observed_error_codes: codes,
+            outcome: if !rec.verdict.is_valid() {
+                OutcomeStatus::Invalid
+            } else {
+                OutcomeStatus::Accepted
+            },
+            detail: "zero-norm incoming Scout state rejected even when receiver is PrePrefillT0"
+                .into(),
         });
     }
 
@@ -2498,10 +3663,14 @@ fn parse_snapshot_value(val: &JsonValue, label: &str) -> Result<Mamba2StateSnaps
     let obj = val.as_object().map_err(|e| format!("{label}: {e}"))?;
     let snapshot_id = get_str(obj, "snapshot_id")?.to_string();
     let episode_id = get_str(obj, "episode_id")?.to_string();
+    let family_id = get_opt_str(obj, "family_id")?.map(String::from);
     let model_digest = get_opt_str(obj, "model_digest")?
         .unwrap_or("sha256:unspecified")
         .to_string();
     let filler_tokens = get_opt_usize(obj, "filler_tokens")?.unwrap_or(0);
+    let filler_corpus_sha256 = get_opt_str(obj, "filler_corpus_sha256")?.map(String::from);
+    let raw_tensor_sha256 = get_opt_str(obj, "raw_tensor_sha256")?.map(String::from);
+    let conv_state_sha256 = get_opt_str(obj, "conv_state_sha256")?.map(String::from);
     let layers_arr = get_required(obj, "layers")?.as_array()?;
     let mut layers = Vec::with_capacity(layers_arr.len());
     for (idx, item) in layers_arr.iter().enumerate() {
@@ -2513,14 +3682,38 @@ fn parse_snapshot_value(val: &JsonValue, label: &str) -> Result<Mamba2StateSnaps
         let head_dim = get_usize(l, "head_dim")?;
         let state_dim = get_usize(l, "state_dim")?;
         let dtype = SsmDtype::from_str_strict(get_opt_str(l, "dtype")?.unwrap_or("float16"))?;
-        let vals_arr = get_required(l, "values")?.as_array()?;
-        let mut values = Vec::with_capacity(vals_arr.len());
-        for (vi, vv) in vals_arr.iter().enumerate() {
-            values.push(
-                vv.as_f64()
-                    .map_err(|e| format!("{label}.layers[{idx}].values[{vi}]: {e}"))?,
-            );
-        }
+        let values = match l.get("values") {
+            None | Some(JsonValue::Null) => Vec::new(),
+            Some(v) => {
+                let vals_arr = v
+                    .as_array()
+                    .map_err(|e| format!("{label}.layers[{idx}].values: {e}"))?;
+                let mut out = Vec::with_capacity(vals_arr.len());
+                for (vi, vv) in vals_arr.iter().enumerate() {
+                    out.push(
+                        vv.as_f64()
+                            .map_err(|e| format!("{label}.layers[{idx}].values[{vi}]: {e}"))?,
+                    );
+                }
+                out
+            }
+        };
+        let per_head_l2_norms = match l.get("per_head_l2_norms") {
+            None | Some(JsonValue::Null) => None,
+            Some(v) => {
+                let norms_arr = v
+                    .as_array()
+                    .map_err(|e| format!("{label}.layers[{idx}].per_head_l2_norms: {e}"))?;
+                let mut out = Vec::with_capacity(norms_arr.len());
+                for (ni, nv) in norms_arr.iter().enumerate() {
+                    out.push(nv.as_f64().map_err(|e| {
+                        format!("{label}.layers[{idx}].per_head_l2_norms[{ni}]: {e}")
+                    })?);
+                }
+                Some(out)
+            }
+        };
+        let layer_raw_tensor_sha256 = get_opt_str(l, "raw_tensor_sha256")?.map(String::from);
         layers.push(Mamba2LayerStateSpec {
             layer_idx,
             num_heads,
@@ -2528,13 +3721,19 @@ fn parse_snapshot_value(val: &JsonValue, label: &str) -> Result<Mamba2StateSnaps
             state_dim,
             dtype,
             values,
+            per_head_l2_norms,
+            raw_tensor_sha256: layer_raw_tensor_sha256,
         });
     }
     Ok(Mamba2StateSnapshot {
         snapshot_id,
         episode_id,
+        family_id,
         model_digest,
         filler_tokens,
+        filler_corpus_sha256,
+        raw_tensor_sha256,
+        conv_state_sha256,
         layers,
     })
 }
@@ -2547,20 +3746,51 @@ pub fn parse_ssm_injection_input_json(raw: &str) -> Result<SsmInjectionRequest, 
         .to_string();
     let arm = SsmInjectionArm::from_str_strict(get_str(obj, "arm")?)?;
     let alpha = get_f64(obj, "alpha")?;
-    let placebo_seed = get_opt_usize(obj, "placebo_seed")?.unwrap_or(42) as u64;
+    let placebo_seed = match obj.get("placebo_seed") {
+        None | Some(JsonValue::Null) => 42u64,
+        Some(v) => v
+            .as_u64()
+            .map_err(|e| format!("field `placebo_seed`: {e}"))?,
+    };
     let target_norm_override = get_opt_f64(obj, "target_norm_override")?;
+    let norm_rel_tol_override = get_opt_f64(obj, "norm_rel_tol_override")?;
+    let conv_state_policy = match get_opt_str(obj, "conv_state_policy")? {
+        None => ConvStatePolicy::ZeroScoutLeak,
+        Some(s) => ConvStatePolicy::from_str_strict(s)?,
+    };
+    let injection_point = match get_opt_str(obj, "injection_point")? {
+        None => SsmInjectionPoint::PostPrefillBlend,
+        Some(s) => SsmInjectionPoint::from_str_strict(s)?,
+    };
+    let max_wire_bytes = get_opt_usize(obj, "max_wire_bytes")?;
+    let wire_bytes_override = get_opt_usize(obj, "wire_bytes_override")?;
+    let strict_digest = get_opt_bool(obj, "strict_digest")?.unwrap_or(false);
+    let require_same_family_counterfactual =
+        get_opt_bool(obj, "require_same_family_counterfactual")?.unwrap_or(false);
     let sender_snapshot =
         parse_snapshot_value(get_required(obj, "sender_snapshot")?, "sender_snapshot")?;
     let receiver_snapshot =
         parse_snapshot_value(get_required(obj, "receiver_snapshot")?, "receiver_snapshot")?;
+    let injected_snapshot = match obj.get("injected_snapshot") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => Some(parse_snapshot_value(v, "injected_snapshot")?),
+    };
     Ok(SsmInjectionRequest {
         request_id,
         arm,
         alpha,
         placebo_seed,
         target_norm_override,
+        norm_rel_tol_override,
+        conv_state_policy,
+        injection_point,
+        max_wire_bytes,
+        wire_bytes_override,
+        strict_digest,
+        require_same_family_counterfactual,
         sender_snapshot,
         receiver_snapshot,
+        injected_snapshot,
     })
 }
 
@@ -2711,8 +3941,9 @@ pub fn ssm_receipt_to_json(rec: &SsmInjectionReceipt) -> String {
                     "{{\"layer_idx\":{},\"element_count\":{},\"wire_bytes\":{},",
                     "\"sender_l2_norm\":{},\"injected_l2_norm\":{},",
                     "\"receiver_pre_l2_norm\":{},\"receiver_post_l2_norm\":{},",
-                    "\"norm_match_abs_err\":{},\"sender_vs_injected_cosine\":{},",
-                    "\"injected_state_digest\":{}}}"
+                    "\"norm_match_abs_err\":{},\"norm_match_rel_err\":{},",
+                    "\"max_head_norm_match_rel_err\":{},\"sender_vs_injected_cosine\":{},",
+                    "\"raw_tensor_sha256\":{},\"injected_state_digest\":{}}}"
                 ),
                 l.layer_idx,
                 l.element_count,
@@ -2722,7 +3953,10 @@ pub fn ssm_receipt_to_json(rec: &SsmInjectionReceipt) -> String {
                 finite_f64(l.receiver_pre_l2_norm),
                 finite_f64(l.receiver_post_l2_norm),
                 finite_f64(l.norm_match_abs_err),
+                finite_f64(l.norm_match_rel_err),
+                finite_f64(l.max_head_norm_match_rel_err),
                 finite_f64(l.sender_vs_injected_cosine),
+                opt_str(l.raw_tensor_sha256.as_deref()),
                 l.injected_state_digest.to_json()
             )
         })
@@ -2735,11 +3969,18 @@ pub fn ssm_receipt_to_json(rec: &SsmInjectionReceipt) -> String {
             "  \"request_id\": {},\n",
             "  \"arm\": {},\n",
             "  \"alpha\": {},\n",
+            "  \"conv_state_policy\": {},\n",
+            "  \"injection_point\": {},\n",
             "  \"filler_tokens\": {},\n",
+            "  \"filler_corpus_sha256\": {},\n",
+            "  \"raw_tensor_sha256\": {},\n",
             "  \"verdict\": {},\n",
             "  \"valid\": {},\n",
             "  \"total_wire_bytes\": {},\n",
+            "  \"max_wire_bytes\": {},\n",
             "  \"max_norm_match_abs_err\": {},\n",
+            "  \"max_norm_match_rel_err\": {},\n",
+            "  \"max_head_norm_match_rel_err\": {},\n",
             "  \"mean_sender_vs_injected_cosine\": {},\n",
             "  \"error_codes\": [{}],\n",
             "  \"detail\": {},\n",
@@ -2751,11 +3992,18 @@ pub fn ssm_receipt_to_json(rec: &SsmInjectionReceipt) -> String {
         quote(&rec.request_id),
         quote(rec.arm.as_str()),
         finite_f64(rec.alpha),
+        quote(rec.conv_state_policy.as_str()),
+        quote(rec.injection_point.as_str()),
         rec.filler_tokens,
+        opt_str(rec.filler_corpus_sha256.as_deref()),
+        opt_str(rec.raw_tensor_sha256.as_deref()),
         quote(rec.verdict.as_str()),
         rec.verdict.is_valid(),
         rec.total_wire_bytes,
+        opt_u64(rec.max_wire_bytes.map(|v| v as u64)),
         finite_f64(rec.max_norm_match_abs_err),
+        finite_f64(rec.max_norm_match_rel_err),
+        finite_f64(rec.max_head_norm_match_rel_err),
         finite_f64(rec.mean_sender_vs_injected_cosine),
         codes.join(","),
         quote(&rec.detail),
@@ -2996,11 +4244,11 @@ mod tests {
             ReloadVerdict::PassUnderTarget
         );
         assert!(rep.hot_reload_report.delta_swap_p95_ms.unwrap_or(99_999.0) < 10_000.0);
-        assert_eq!(rep.ssm_arm_receipts.len(), 4);
+        assert_eq!(rep.ssm_arm_receipts.len(), 6);
         for rec in &rep.ssm_arm_receipts {
-            assert_eq!(rec.verdict, SsmContractVerdict::Valid);
+            assert_eq!(rec.verdict, SsmContractVerdict::Valid, "{}", rec.request_id);
         }
-        assert_eq!(rep.negative_controls.len(), 10);
+        assert_eq!(rep.negative_controls.len(), 15);
         for nc in &rep.negative_controls {
             assert_ne!(nc.outcome, OutcomeStatus::Accepted, "{}", nc.case_id);
             assert!(
@@ -3010,6 +4258,468 @@ mod tests {
                 "case {} missing expected error {}",
                 nc.case_id,
                 nc.expected_error_code
+            );
+        }
+    }
+
+    #[test]
+    fn per_head_placebo_preserves_heterogeneous_head_norms_and_varies_by_task() {
+        let mut snap = synthetic_snapshot("s-het", "ep-alpha", &[44, 46], 0, 707);
+        // Amplify head scales across 3 orders of magnitude (0.1, 1.0, 10.0, 100.0).
+        for layer in &mut snap.layers {
+            let head_elems = layer.head_dim * layer.state_dim;
+            let scales = [0.1_f64, 1.0, 10.0, 100.0];
+            for (h, &s) in scales.iter().enumerate() {
+                for v in &mut layer.values[h * head_elems..(h + 1) * head_elems] {
+                    *v *= s;
+                }
+            }
+        }
+        let placebo_a = placebo_shuffle_snapshot(&snap, 42).expect("placebo a");
+        let mut snap_b = snap.clone();
+        snap_b.episode_id = "ep-beta".into();
+        let placebo_b = placebo_shuffle_snapshot(&snap_b, 42).expect("placebo b");
+
+        // Same base seed on distinct episodes must produce distinct permutations!
+        assert_ne!(placebo_a.layers[0].values, placebo_b.layers[0].values);
+
+        for (orig_l, plac_l) in snap.layers.iter().zip(placebo_a.layers.iter()) {
+            let orig_heads = orig_l.head_l2_norms().expect("orig heads");
+            let plac_heads = plac_l.head_l2_norms().expect("plac heads");
+            assert_eq!(orig_heads.len(), plac_heads.len());
+            for (&oh, &ph) in orig_heads.iter().zip(plac_heads.iter()) {
+                assert!(
+                    relative_l2_err(ph, oh) <= 1e-12,
+                    "per-head L2 norm drifted: orig={oh}, placebo={ph}"
+                );
+            }
+            let cos = cosine_f64(&orig_l.values, &plac_l.values).expect("cos");
+            assert!(cos.abs() < 0.5, "placebo should decorrelate: cos={cos}");
+        }
+    }
+
+    #[test]
+    fn conv_state_policy_and_pre_prefill_t0_zero_receiver_vs_zero_scout() {
+        let sender = synthetic_snapshot("s-t0", "ep-1", &[44, 48], 0, 111);
+        let mut zero_recv = synthetic_snapshot("r-t0", "ep-1", &[44, 48], 0, 222);
+        for l in &mut zero_recv.layers {
+            for v in &mut l.values {
+                *v = 0.0;
+            }
+        }
+
+        // Legal at PrePrefillT0
+        let rec_t0 = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "t0-ok".into(),
+            arm: SsmInjectionArm::ActiveTransfer,
+            alpha: 1.0,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender.clone(),
+            receiver_snapshot: zero_recv.clone(),
+            injected_snapshot: None,
+        });
+        assert_eq!(rec_t0.verdict, SsmContractVerdict::Valid);
+        assert_eq!(rec_t0.conv_state_policy, ConvStatePolicy::ZeroScoutLeak);
+        assert_eq!(rec_t0.injection_point, SsmInjectionPoint::PrePrefillT0);
+        assert_eq!(rec_t0.layer_metrics[0].receiver_pre_l2_norm, 0.0);
+        assert!(
+            relative_l2_err(
+                rec_t0.layer_metrics[0].receiver_post_l2_norm,
+                rec_t0.layer_metrics[0].sender_l2_norm
+            ) <= 1e-12
+        );
+
+        // Illegal at PostPrefillBlend
+        let rec_post = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "post-zero-reject".into(),
+            arm: SsmInjectionArm::ActiveTransfer,
+            alpha: 0.5,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::MatchedAllArms,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender,
+            receiver_snapshot: zero_recv.clone(),
+            injected_snapshot: None,
+        });
+        assert_eq!(rec_post.verdict, SsmContractVerdict::Rejected);
+        assert!(rec_post.error_codes.contains(&SsmErrorCode::ZeroNormState));
+
+        // Zero-norm incoming Scout sender is STILL rejected at PrePrefillT0
+        let rec_zero_scout = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "t0-zero-scout-reject".into(),
+            arm: SsmInjectionArm::ActiveTransfer,
+            alpha: 1.0,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: zero_recv.clone(),
+            receiver_snapshot: zero_recv,
+            injected_snapshot: None,
+        });
+        assert_eq!(rec_zero_scout.verdict, SsmContractVerdict::Rejected);
+        assert!(rec_zero_scout
+            .error_codes
+            .contains(&SsmErrorCode::ZeroNormState));
+    }
+
+    #[test]
+    fn counterfactual_derangement_enforces_bijection_and_same_family_stratification() {
+        let orig = vec!["e1".into(), "e2".into(), "e3".into(), "e4".into()];
+        let good = vec!["e2".into(), "e1".into(), "e4".into(), "e3".into()];
+        let fams = vec!["fA".into(), "fA".into(), "fB".into(), "fB".into()];
+
+        assert!(validate_counterfactual_derangement(&orig, &good).is_ok());
+        assert!(validate_stratified_counterfactual_derangement(
+            &orig,
+            &good,
+            Some(&fams),
+            Some(&fams)
+        )
+        .is_ok());
+
+        // Fixed-point-free but all collapsed to one donor -> NOT a permutation!
+        let collapsed = vec!["e2".into(), "e1".into(), "e1".into(), "e1".into()];
+        assert_eq!(
+            validate_counterfactual_derangement(&orig, &collapsed),
+            Err(SsmErrorCode::CounterfactualNotPermutation)
+        );
+
+        // Cross-family bijection -> family mismatch!
+        let cross_swap = vec!["e3".into(), "e4".into(), "e1".into(), "e2".into()];
+        let cross_fams = vec!["fB".into(), "fB".into(), "fA".into(), "fA".into()];
+        assert_eq!(
+            validate_stratified_counterfactual_derangement(
+                &orig,
+                &cross_swap,
+                Some(&fams),
+                Some(&cross_fams)
+            ),
+            Err(SsmErrorCode::CounterfactualFamilyMismatch)
+        );
+    }
+
+    #[test]
+    fn full_scale_nemotron_35_summary_mode_and_strict_digest_guards() {
+        let model_sha = format!("sha256:{}", sha256_hex(b"nemotron-3.5-real-pinned-weights"));
+        let sender_raw_sha = sha256_hex(b"scout-23-layer-bf16-raw-bytes");
+        let placebo_raw_sha = sha256_hex(b"placebo-23-layer-bf16-raw-bytes");
+        let zero_recv_raw_sha = sha256_hex(b"patcher-t0-zero-bf16-raw-bytes");
+
+        // All 23 Mamba-2 layers at live Nemotron-3.5 scale (64 x 64 x 128 = 524,288 elems/layer)
+        let mut sender_layers = Vec::with_capacity(NEMOTRON_MAMBA2_LAYERS.len());
+        let mut recv_layers = Vec::with_capacity(NEMOTRON_MAMBA2_LAYERS.len());
+        let mut placebo_ok_layers = Vec::with_capacity(NEMOTRON_MAMBA2_LAYERS.len());
+        let mut placebo_drift_layers = Vec::with_capacity(NEMOTRON_MAMBA2_LAYERS.len());
+
+        for &layer_idx in &NEMOTRON_MAMBA2_LAYERS {
+            let head_norms: Vec<f64> = (0..64)
+                .map(|h| 1.5 + (h as f64) * 0.75 + (layer_idx as f64) * 0.1)
+                .collect();
+            let bf16_jitter_ok: Vec<f64> = head_norms.iter().map(|&n| n * 1.004).collect();
+            let bf16_jitter_bad: Vec<f64> = head_norms.iter().map(|&n| n * 1.025).collect();
+            sender_layers.push(Mamba2LayerStateSpec {
+                layer_idx,
+                num_heads: 64,
+                head_dim: 64,
+                state_dim: 128,
+                dtype: SsmDtype::Bf16,
+                values: Vec::new(),
+                per_head_l2_norms: Some(head_norms),
+                raw_tensor_sha256: Some(sha256_hex(format!("s-layer-{layer_idx}").as_bytes())),
+            });
+            recv_layers.push(Mamba2LayerStateSpec {
+                layer_idx,
+                num_heads: 64,
+                head_dim: 64,
+                state_dim: 128,
+                dtype: SsmDtype::Bf16,
+                values: Vec::new(),
+                per_head_l2_norms: Some(vec![0.0; 64]),
+                raw_tensor_sha256: Some(sha256_hex(format!("r-layer-{layer_idx}").as_bytes())),
+            });
+            placebo_ok_layers.push(Mamba2LayerStateSpec {
+                layer_idx,
+                num_heads: 64,
+                head_dim: 64,
+                state_dim: 128,
+                dtype: SsmDtype::Bf16,
+                values: Vec::new(),
+                per_head_l2_norms: Some(bf16_jitter_ok),
+                raw_tensor_sha256: Some(sha256_hex(format!("p-ok-layer-{layer_idx}").as_bytes())),
+            });
+            placebo_drift_layers.push(Mamba2LayerStateSpec {
+                layer_idx,
+                num_heads: 64,
+                head_dim: 64,
+                state_dim: 128,
+                dtype: SsmDtype::Bf16,
+                values: Vec::new(),
+                per_head_l2_norms: Some(bf16_jitter_bad),
+                raw_tensor_sha256: Some(sha256_hex(format!("p-bad-layer-{layer_idx}").as_bytes())),
+            });
+        }
+
+        let sender = Mamba2StateSnapshot {
+            snapshot_id: "live-scout-23l".into(),
+            episode_id: "ep-live-1".into(),
+            family_id: Some("p3_arith".into()),
+            model_digest: model_sha.clone(),
+            filler_tokens: 0,
+            filler_corpus_sha256: None,
+            raw_tensor_sha256: Some(sender_raw_sha.clone()),
+            conv_state_sha256: Some(sha256_hex(b"zero-conv")),
+            layers: sender_layers,
+        };
+        let recv = Mamba2StateSnapshot {
+            snapshot_id: "live-recv-t0".into(),
+            episode_id: "ep-live-1".into(),
+            family_id: Some("p3_arith".into()),
+            model_digest: model_sha.clone(),
+            filler_tokens: 32,
+            filler_corpus_sha256: Some(sha256_hex(b"filler-corpus-f32")),
+            raw_tensor_sha256: Some(zero_recv_raw_sha),
+            conv_state_sha256: Some(sha256_hex(b"zero-conv")),
+            layers: recv_layers,
+        };
+        let placebo_ok = Mamba2StateSnapshot {
+            snapshot_id: "live-placebo-bf16-ok".into(),
+            episode_id: "ep-live-1".into(),
+            family_id: Some("p3_arith".into()),
+            model_digest: model_sha.clone(),
+            filler_tokens: 0,
+            filler_corpus_sha256: None,
+            raw_tensor_sha256: Some(placebo_raw_sha),
+            conv_state_sha256: Some(sha256_hex(b"zero-conv")),
+            layers: placebo_ok_layers,
+        };
+        let placebo_bad = Mamba2StateSnapshot {
+            snapshot_id: "live-placebo-bf16-drift".into(),
+            episode_id: "ep-live-1".into(),
+            family_id: Some("p3_arith".into()),
+            model_digest: model_sha,
+            filler_tokens: 0,
+            filler_corpus_sha256: None,
+            raw_tensor_sha256: Some(sha256_hex(b"placebo-bad-raw")),
+            conv_state_sha256: Some(sha256_hex(b"zero-conv")),
+            layers: placebo_drift_layers,
+        };
+
+        // 0.4% BF16 post-cast jitter passes BF16 relative tol (1e-2) across all 23 layers!
+        let rec_ok = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "live-23l-bf16-placebo-ok".into(),
+            arm: SsmInjectionArm::PlaceboNormMatched,
+            alpha: 1.0,
+            placebo_seed: 99,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender.clone(),
+            receiver_snapshot: recv.clone(),
+            injected_snapshot: Some(placebo_ok.clone()),
+        });
+        assert_eq!(rec_ok.verdict, SsmContractVerdict::Valid);
+        assert_eq!(rec_ok.layer_metrics.len(), 23);
+        assert_eq!(rec_ok.total_wire_bytes, 23 * 64 * 64 * 128 * 2);
+        assert!(rec_ok.max_head_norm_match_rel_err > 0.003);
+        assert!(rec_ok.max_head_norm_match_rel_err <= SSM_NORM_REL_TOL_BF16);
+
+        // 2.5% drift exceeds BF16 relative tol -> E_SSM_NORM_MISMATCH
+        let rec_drift = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "live-23l-bf16-placebo-drift".into(),
+            arm: SsmInjectionArm::PlaceboNormMatched,
+            alpha: 1.0,
+            placebo_seed: 99,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender.clone(),
+            receiver_snapshot: recv.clone(),
+            injected_snapshot: Some(placebo_bad),
+        });
+        assert_eq!(rec_drift.verdict, SsmContractVerdict::Rejected);
+        assert!(rec_drift.error_codes.contains(&SsmErrorCode::NormMismatch));
+
+        // Identical raw_tensor_sha256 on placebo vs sender fails closed!
+        let mut spoofed_placebo = placebo_ok;
+        spoofed_placebo.raw_tensor_sha256 = Some(sender_raw_sha);
+        let rec_spoof = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "live-placebo-spoof".into(),
+            arm: SsmInjectionArm::PlaceboNormMatched,
+            alpha: 1.0,
+            placebo_seed: 99,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: None,
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender,
+            receiver_snapshot: recv,
+            injected_snapshot: Some(spoofed_placebo),
+        });
+        assert_eq!(rec_spoof.verdict, SsmContractVerdict::Rejected);
+        assert!(rec_spoof.error_codes.contains(&SsmErrorCode::InvalidDigest));
+    }
+
+    #[test]
+    fn signed_receipt_digest_binds_all_six_required_fields() {
+        let sender = synthetic_snapshot("s-dig", "ep-1", &[44], 0, 10);
+        let recv = synthetic_snapshot("r-dig", "ep-1", &[44], 32, 20);
+        let base_req = SsmInjectionRequest {
+            request_id: "digest-check".into(),
+            arm: SsmInjectionArm::ActiveTransfer,
+            alpha: 0.5,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: None,
+            wire_bytes_override: Some(256),
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender,
+            receiver_snapshot: recv,
+            injected_snapshot: None,
+        };
+        let base_hex = execute_ssm_injection(&base_req).receipt_digest.hex;
+
+        // 1. filler_tokens
+        let mut r1 = base_req.clone();
+        r1.receiver_snapshot.filler_tokens = 128;
+        assert_ne!(execute_ssm_injection(&r1).receipt_digest.hex, base_hex);
+
+        // 2. filler_corpus_sha256
+        let mut r2 = base_req.clone();
+        r2.receiver_snapshot.filler_corpus_sha256 = Some(sha256_hex(b"other-filler-corpus"));
+        assert_ne!(execute_ssm_injection(&r2).receipt_digest.hex, base_hex);
+
+        // 3. conv_state_policy
+        let mut r3 = base_req.clone();
+        r3.conv_state_policy = ConvStatePolicy::MatchedAllArms;
+        assert_ne!(execute_ssm_injection(&r3).receipt_digest.hex, base_hex);
+
+        // 4. injection_point
+        let mut r4 = base_req.clone();
+        r4.injection_point = SsmInjectionPoint::PrePrefillT0;
+        assert_ne!(execute_ssm_injection(&r4).receipt_digest.hex, base_hex);
+
+        // 5. wire_bytes
+        let mut r5 = base_req.clone();
+        r5.wire_bytes_override = Some(128);
+        assert_ne!(execute_ssm_injection(&r5).receipt_digest.hex, base_hex);
+
+        // 6. raw_tensor_sha256
+        let mut r6 = base_req;
+        r6.sender_snapshot.raw_tensor_sha256 = Some(sha256_hex(b"different-raw-tensor"));
+        assert_ne!(execute_ssm_injection(&r6).receipt_digest.hex, base_hex);
+    }
+
+    #[test]
+    fn equal_bandwidth_text_blend_with_zeros_and_wire_budget_parity() {
+        let sender = synthetic_snapshot("s-arm", "ep-1", &[44, 48], 0, 51);
+        let recv = synthetic_snapshot("r-arm", "ep-1", &[44, 48], 0, 52);
+
+        // EqualBandwidthText within 256 B cap passes
+        let ebt_ok = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "ebt-ok".into(),
+            arm: SsmInjectionArm::EqualBandwidthText,
+            alpha: 0.0,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: Some(256),
+            wire_bytes_override: Some(256),
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender.clone(),
+            receiver_snapshot: recv.clone(),
+            injected_snapshot: None,
+        });
+        assert_eq!(ebt_ok.verdict, SsmContractVerdict::Valid);
+        assert_eq!(ebt_ok.total_wire_bytes, 256);
+
+        // EqualBandwidthText exceeding 256 B cap fails closed with E_SSM_WIRE_BUDGET_EXCEEDED
+        let ebt_over = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "ebt-over".into(),
+            arm: SsmInjectionArm::EqualBandwidthText,
+            alpha: 0.0,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PrePrefillT0,
+            max_wire_bytes: Some(256),
+            wire_bytes_override: Some(257),
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender.clone(),
+            receiver_snapshot: recv.clone(),
+            injected_snapshot: None,
+        });
+        assert_eq!(ebt_over.verdict, SsmContractVerdict::Rejected);
+        assert!(ebt_over
+            .error_codes
+            .contains(&SsmErrorCode::WireBudgetExceeded));
+
+        // BlendWithZeros halves receiver norm at alpha=0.5 with zero wire bytes
+        let bwz = execute_ssm_injection(&SsmInjectionRequest {
+            request_id: "bwz-half".into(),
+            arm: SsmInjectionArm::BlendWithZeros,
+            alpha: 0.5,
+            placebo_seed: 42,
+            target_norm_override: None,
+            norm_rel_tol_override: None,
+            conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+            injection_point: SsmInjectionPoint::PostPrefillBlend,
+            max_wire_bytes: Some(0),
+            wire_bytes_override: None,
+            strict_digest: true,
+            require_same_family_counterfactual: false,
+            sender_snapshot: sender,
+            receiver_snapshot: recv,
+            injected_snapshot: None,
+        });
+        assert_eq!(bwz.verdict, SsmContractVerdict::Valid);
+        assert_eq!(bwz.total_wire_bytes, 0);
+        for m in &bwz.layer_metrics {
+            assert_eq!(m.injected_l2_norm, 0.0);
+            assert!(
+                relative_l2_err(m.receiver_post_l2_norm, 0.5 * m.receiver_pre_l2_norm) <= 1e-12
             );
         }
     }

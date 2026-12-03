@@ -4,12 +4,13 @@ use std::process::Command;
 use inference_lab::json::sha256_hex;
 use inference_lab::nemotron_ssm_rsi::{
     audit_batch_jitter, evaluate_hot_reload_benchmark, execute_ssm_injection,
-    is_nemotron_mamba2_layer, l2_norm_f64, placebo_shuffle_snapshot, run_default_harness,
-    validate_counterfactual_derangement, BatchConcurrencyTier, BatchJitterAuditInput,
+    is_nemotron_mamba2_layer, l2_norm_f64, placebo_shuffle_snapshot, relative_l2_err,
+    run_default_harness, validate_counterfactual_derangement,
+    validate_stratified_counterfactual_derangement, BatchConcurrencyTier, BatchJitterAuditInput,
     BatchJitterErrorCode, BatchJitterGatePolicy, BatchJitterVerdict, BatchObservation,
-    Mamba2LayerStateSpec, Mamba2StateSnapshot, ReloadVerdict, SsmContractVerdict, SsmDtype,
-    SsmErrorCode, SsmInjectionArm, SsmInjectionRequest, NEMOTRON_ATTN_LAYERS,
-    NEMOTRON_MAMBA2_LAYERS, SSM_NORM_MATCH_TOL,
+    ConvStatePolicy, Mamba2LayerStateSpec, Mamba2StateSnapshot, ReloadVerdict, SsmContractVerdict,
+    SsmDtype, SsmErrorCode, SsmInjectionArm, SsmInjectionPoint, SsmInjectionRequest,
+    NEMOTRON_ATTN_LAYERS, NEMOTRON_MAMBA2_LAYERS, SSM_NORM_MATCH_TOL,
 };
 use inference_lab::provenance::{ExecutionClass, OutcomeStatus};
 
@@ -75,8 +76,8 @@ fn nemotron_ssm_rsi_default_harness_invariants_and_controls() {
     assert_eq!(delta_summary.accepted_trials, 2);
     assert_eq!(delta_summary.failed_trials, 1);
 
-    // 4. Mamba-2 SSM-state 4-arm matrix + F in {0, 32, 128}
-    assert_eq!(rep.ssm_arm_receipts.len(), 4);
+    // 4. Mamba-2 SSM-state 6-arm matrix + F in {0, 32, 128}
+    assert_eq!(rep.ssm_arm_receipts.len(), 6);
     let active = rep
         .ssm_arm_receipts
         .iter()
@@ -92,15 +93,28 @@ fn nemotron_ssm_rsi_default_harness_invariants_and_controls() {
         .iter()
         .find(|r| r.arm == SsmInjectionArm::None)
         .unwrap();
+    let eq_text = rep
+        .ssm_arm_receipts
+        .iter()
+        .find(|r| r.arm == SsmInjectionArm::EqualBandwidthText)
+        .unwrap();
+    let blend_zeros = rep
+        .ssm_arm_receipts
+        .iter()
+        .find(|r| r.arm == SsmInjectionArm::BlendWithZeros)
+        .unwrap();
     assert!(active.mean_sender_vs_injected_cosine > 0.999);
     assert!(placebo.max_norm_match_abs_err <= SSM_NORM_MATCH_TOL);
+    assert!(placebo.max_head_norm_match_rel_err <= SSM_NORM_MATCH_TOL);
     assert!(placebo.mean_sender_vs_injected_cosine.abs() < 0.35);
     assert_eq!(none.total_wire_bytes, 0);
     assert!(active.total_wire_bytes > 0);
+    assert_eq!(eq_text.total_wire_bytes, 192);
+    assert_eq!(blend_zeros.total_wire_bytes, 0);
     assert_eq!(rep.filler_survival_receipts.len(), 3);
 
-    // 5. All 10 executable negative controls fail closed with exact expected error codes
-    assert_eq!(rep.negative_controls.len(), 10);
+    // 5. All 15 executable negative controls fail closed with exact expected error codes
+    assert_eq!(rep.negative_controls.len(), 15);
     for nc in &rep.negative_controls {
         assert_ne!(nc.outcome, OutcomeStatus::Accepted, "{}", nc.case_id);
         assert!(
@@ -126,8 +140,12 @@ fn mamba2_placebo_norm_match_derangement_and_layer_guards() {
     let snap = Mamba2StateSnapshot {
         snapshot_id: "unit-snap".into(),
         episode_id: "ep-a".into(),
+        family_id: Some("fam-1".into()),
         model_digest: "sha256:test".into(),
         filler_tokens: 32,
+        filler_corpus_sha256: None,
+        raw_tensor_sha256: None,
+        conv_state_sha256: None,
         layers: vec![Mamba2LayerStateSpec {
             layer_idx: 44,
             num_heads: 2,
@@ -135,14 +153,21 @@ fn mamba2_placebo_norm_match_derangement_and_layer_guards() {
             state_dim: 4,
             dtype: SsmDtype::Fp16,
             values: (0..32).map(|i| ((i as f64) - 15.5) * 0.1).collect(),
+            per_head_l2_norms: None,
+            raw_tensor_sha256: None,
         }],
     };
     let orig_norm = l2_norm_f64(&snap.layers[0].values).unwrap();
+    let orig_heads = snap.layers[0].head_l2_norms().unwrap();
     let placebo1 = placebo_shuffle_snapshot(&snap, 99).unwrap();
     let placebo2 = placebo_shuffle_snapshot(&snap, 99).unwrap();
     assert_eq!(placebo1, placebo2);
     let placebo_norm = l2_norm_f64(&placebo1.layers[0].values).unwrap();
     assert!((orig_norm - placebo_norm).abs() <= SSM_NORM_MATCH_TOL);
+    let placebo_heads = placebo1.layers[0].head_l2_norms().unwrap();
+    for (&oh, &ph) in orig_heads.iter().zip(placebo_heads.iter()) {
+        assert!(relative_l2_err(ph, oh) <= SSM_NORM_MATCH_TOL);
+    }
     assert_ne!(snap.layers[0].values, placebo1.layers[0].values);
 
     assert!(validate_counterfactual_derangement(
@@ -156,6 +181,22 @@ fn mamba2_placebo_norm_match_derangement_and_layer_guards() {
             &["e1".into(), "e3".into()]
         ),
         Err(SsmErrorCode::CounterfactualFixedPoint)
+    );
+    assert_eq!(
+        validate_counterfactual_derangement(
+            &["e1".into(), "e2".into(), "e3".into()],
+            &["e2".into(), "e3".into(), "e2".into()]
+        ),
+        Err(SsmErrorCode::CounterfactualNotPermutation)
+    );
+    assert_eq!(
+        validate_stratified_counterfactual_derangement(
+            &["e1".into(), "e2".into()],
+            &["e2".into(), "e1".into()],
+            Some(&["fam-a".into(), "fam-b".into()]),
+            Some(&["fam-b".into(), "fam-a".into()])
+        ),
+        Err(SsmErrorCode::CounterfactualFamilyMismatch)
     );
 
     // Reject duplicate task observation at same tier
@@ -208,8 +249,16 @@ fn mamba2_placebo_norm_match_derangement_and_layer_guards() {
         alpha: 0.5,
         placebo_seed: 1,
         target_norm_override: None,
+        norm_rel_tol_override: None,
+        conv_state_policy: ConvStatePolicy::ZeroScoutLeak,
+        injection_point: SsmInjectionPoint::PostPrefillBlend,
+        max_wire_bytes: None,
+        wire_bytes_override: None,
+        strict_digest: false,
+        require_same_family_counterfactual: false,
         sender_snapshot: snap,
         receiver_snapshot: snap_b,
+        injected_snapshot: None,
     });
     assert_eq!(rec.verdict, SsmContractVerdict::Rejected);
     assert!(rec.error_codes.contains(&SsmErrorCode::LayerSetMismatch));
@@ -384,6 +433,124 @@ fn cli_nemotron_ssm_rsi_two_run_determinism_and_live_input_modes() {
     assert_eq!(sproc.status.code(), Some(3));
     let sres = fs::read_to_string(ssm_out.join("results.json")).unwrap();
     assert!(sres.contains("E_SSM_NON_MAMBA_LAYER"));
+
+    // 5. Live --validate-ssm-state full-scale Nemotron-3.5 (64x64x128) summary mode + PrePrefillT0 zero receiver (exit 0)
+    let model_sha = sha256_hex(b"nemotron-3.5-lightning-cli-test-model");
+    let sender_sha = sha256_hex(b"scout-bf16-fullscale-raw-bytes");
+    let recv_sha = sha256_hex(b"patcher-t0-zero-raw-bytes");
+    let filler_sha = sha256_hex(b"filler-corpus-32-tokens");
+    let head_norms_s: Vec<String> = (0..64)
+        .map(|h| format!("{:.3}", 1.0 + (h as f64) * 0.5))
+        .collect();
+    let head_norms_z: Vec<String> = vec!["0.0".into(); 64];
+    let fullscale_in = base.join("ssm_fullscale_t0.json");
+    fs::write(
+        &fullscale_in,
+        format!(
+            r#"{{
+              "request_id": "cli-fullscale-t0-ok",
+              "arm": "active_transfer",
+              "alpha": 1.0,
+              "conv_state_policy": "zero_scout_leak",
+              "injection_point": "pre_prefill_t0",
+              "strict_digest": true,
+              "sender_snapshot": {{
+                "snapshot_id": "s-full",
+                "episode_id": "ep-fs-1",
+                "family_id": "p3_arith",
+                "model_digest": "sha256:{model_sha}",
+                "filler_tokens": 0,
+                "raw_tensor_sha256": "{sender_sha}",
+                "layers": [
+                  {{"layer_idx": 44, "num_heads": 64, "head_dim": 64, "state_dim": 128, "dtype": "bfloat16", "per_head_l2_norms": [{}], "raw_tensor_sha256": "{sender_sha}"}}
+                ]
+              }},
+              "receiver_snapshot": {{
+                "snapshot_id": "r-full-t0",
+                "episode_id": "ep-fs-1",
+                "family_id": "p3_arith",
+                "model_digest": "sha256:{model_sha}",
+                "filler_tokens": 32,
+                "filler_corpus_sha256": "{filler_sha}",
+                "raw_tensor_sha256": "{recv_sha}",
+                "layers": [
+                  {{"layer_idx": 44, "num_heads": 64, "head_dim": 64, "state_dim": 128, "dtype": "bfloat16", "per_head_l2_norms": [{}], "raw_tensor_sha256": "{recv_sha}"}}
+                ]
+              }}
+            }}"#,
+            head_norms_s.join(","),
+            head_norms_z.join(","),
+        ),
+    )
+    .unwrap();
+    let fullscale_out = base.join("ssm-fullscale-out");
+    let fs_proc = Command::new(bin)
+        .args([
+            "nemotron-ssm-rsi",
+            "--validate-ssm-state",
+            "--input",
+            fullscale_in.to_str().unwrap(),
+            "--out",
+            fullscale_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fs_proc.status.code(),
+        Some(0),
+        "fullscale t0 failed: {}",
+        String::from_utf8_lossy(&fs_proc.stderr)
+    );
+    let fs_res = fs::read_to_string(fullscale_out.join("results.json")).unwrap();
+    assert!(fs_res.contains("\"verdict\": \"VALID\""));
+    assert!(fs_res.contains("\"total_wire_bytes\": 1048576"));
+    assert!(fs_res.contains("\"conv_state_policy\": \"zero_scout_leak\""));
+    assert!(fs_res.contains("\"injection_point\": \"pre_prefill_t0\""));
+    assert!(fs_res.contains(&sender_sha));
+
+    // 6. Live --validate-ssm-state equal_bandwidth_text wire budget exceeded (exit 3)
+    let ebt_in = base.join("ssm_ebt_over.json");
+    fs::write(
+        &ebt_in,
+        format!(
+            r#"{{
+              "request_id": "cli-ebt-over",
+              "arm": "equal_bandwidth_text",
+              "alpha": 0.0,
+              "max_wire_bytes": 256,
+              "wire_bytes_override": 300,
+              "strict_digest": true,
+              "sender_snapshot": {{
+                "snapshot_id": "s1",
+                "episode_id": "ep1",
+                "model_digest": "sha256:{model_sha}",
+                "layers": [{{"layer_idx": 44, "num_heads": 2, "head_dim": 2, "state_dim": 2, "dtype": "float16", "values": [1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0]}}]
+              }},
+              "receiver_snapshot": {{
+                "snapshot_id": "r1",
+                "episode_id": "ep1",
+                "model_digest": "sha256:{model_sha}",
+                "layers": [{{"layer_idx": 44, "num_heads": 2, "head_dim": 2, "state_dim": 2, "dtype": "float16", "values": [0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]}}]
+              }}
+            }}"#
+        ),
+    )
+    .unwrap();
+    let ebt_out = base.join("ssm-ebt-over-out");
+    let ebt_proc = Command::new(bin)
+        .args([
+            "nemotron-ssm-rsi",
+            "--validate-ssm-state",
+            "--input",
+            ebt_in.to_str().unwrap(),
+            "--out",
+            ebt_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ebt_proc.status.code(), Some(3));
+    let ebt_res = fs::read_to_string(ebt_out.join("results.json")).unwrap();
+    assert!(ebt_res.contains("E_SSM_WIRE_BUDGET_EXCEEDED"));
 
     let _ = fs::remove_dir_all(&base);
 }
