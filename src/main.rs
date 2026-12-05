@@ -1616,8 +1616,10 @@ fn run_with_status(command: Command) -> Result<RunOutcome, String> {
     match command {
         Command::NemotronSsmAuditBatchJitter { input, out } => {
             let raw = read_input_json(&input)?;
-            let parsed = nemotron_ssm_rsi::parse_batch_jitter_input_json(&raw)?;
-            let report = nemotron_ssm_rsi::audit_batch_jitter(&parsed);
+            let report = match nemotron_ssm_rsi::parse_batch_jitter_input_json(&raw) {
+                Ok(parsed) => nemotron_ssm_rsi::audit_batch_jitter(&parsed),
+                Err(err_msg) => nemotron_ssm_rsi::invalid_batch_jitter_schema_report(err_msg),
+            };
             let inputs = live_input_manifest_json("audit_batch_jitter", &raw);
             let results = nemotron_ssm_rsi::batch_jitter_report_to_json(&report);
             let summary = format!(
