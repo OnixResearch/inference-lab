@@ -18,6 +18,7 @@ pub mod batch6;
 pub mod batch7;
 pub mod batch8;
 pub mod batch9;
+pub mod batch_common;
 pub mod biollm_protocol;
 pub mod blink_cpu_free_serving;
 pub mod clairic_extraction;

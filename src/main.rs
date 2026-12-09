@@ -10,8 +10,8 @@ use std::process::ExitCode;
 use inference_lab::{
     activation_injection_controls, adaptive_spec, adv_spec_reasoning, alora_prefix_cache,
     anchor_label_drafter, apple_nvidia_sidecar, batch2, batch3, batch4, batch5, batch6, batch7,
-    batch8, batch9, biollm_protocol, blink_cpu_free_serving, clairic_extraction, compact_hybrids,
-    cpu_contention, decode_megakernels, deepseek_ref, deepseek_spark, diffusion,
+    batch8, batch9, batch_common, biollm_protocol, blink_cpu_free_serving, clairic_extraction,
+    compact_hybrids, cpu_contention, decode_megakernels, deepseek_ref, deepseek_spark, diffusion,
     disagg_kv_transfer, djev_protocol, drafter_opd_replay, drafting, exl3_longctx_quant,
     expert_placement, flash_topk, ggml_ops, graphical_sampling, harness_lora_compare,
     hetero_rollout, hnet_byte_modeling, hypertune_kv_adapters, inkling_mini_serve,
@@ -573,196 +573,7 @@ fn publish_with_manifest(
     Ok(())
 }
 
-fn publish_batch2_suite(path: &Path, bundle: &batch2::Batch2Bundle) -> Result<(), String> {
-    fs::create_dir(path).map_err(|error| {
-        format!(
-            "cannot create new output directory {}: {error}",
-            path.display()
-        )
-    })?;
-    for suite in &bundle.suites {
-        publish(
-            &path.join(suite.subdir),
-            &suite.inputs_json,
-            &suite.results_json,
-            &suite.summary_md,
-        )?;
-    }
-    for (name, content) in [
-        ("inputs.json", bundle.aggregate_inputs_json.as_str()),
-        ("results.json", bundle.aggregate_results_json.as_str()),
-        ("summary.md", bundle.aggregate_summary_md.as_str()),
-        ("manifest.json", bundle.manifest_json.as_str()),
-    ] {
-        write_new_file(&path.join(name), content.as_bytes())?;
-    }
-    write_new_file(&path.join("COMPLETE"), &[])?;
-    Ok(())
-}
-
-fn publish_batch3_suite(path: &Path, bundle: &batch3::Batch3Bundle) -> Result<(), String> {
-    fs::create_dir(path).map_err(|error| {
-        format!(
-            "cannot create new output directory {}: {error}",
-            path.display()
-        )
-    })?;
-    for suite in &bundle.suites {
-        publish(
-            &path.join(suite.subdir),
-            &suite.inputs_json,
-            &suite.results_json,
-            &suite.summary_md,
-        )?;
-    }
-    for (name, content) in [
-        ("inputs.json", bundle.aggregate_inputs_json.as_str()),
-        ("results.json", bundle.aggregate_results_json.as_str()),
-        ("summary.md", bundle.aggregate_summary_md.as_str()),
-        ("manifest.json", bundle.manifest_json.as_str()),
-    ] {
-        write_new_file(&path.join(name), content.as_bytes())?;
-    }
-    write_new_file(&path.join("COMPLETE"), &[])?;
-    Ok(())
-}
-
-fn publish_batch4_suite(path: &Path, bundle: &batch4::Batch4Bundle) -> Result<(), String> {
-    fs::create_dir(path).map_err(|error| {
-        format!(
-            "cannot create new output directory {}: {error}",
-            path.display()
-        )
-    })?;
-    for suite in &bundle.suites {
-        publish(
-            &path.join(suite.subdir),
-            &suite.inputs_json,
-            &suite.results_json,
-            &suite.summary_md,
-        )?;
-    }
-    for (name, content) in [
-        ("inputs.json", bundle.aggregate_inputs_json.as_str()),
-        ("results.json", bundle.aggregate_results_json.as_str()),
-        ("summary.md", bundle.aggregate_summary_md.as_str()),
-        ("manifest.json", bundle.manifest_json.as_str()),
-    ] {
-        write_new_file(&path.join(name), content.as_bytes())?;
-    }
-    write_new_file(&path.join("COMPLETE"), &[])?;
-    Ok(())
-}
-
-fn publish_batch5_suite(path: &Path, bundle: &batch5::Batch5Bundle) -> Result<(), String> {
-    fs::create_dir(path).map_err(|error| {
-        format!(
-            "cannot create new output directory {}: {error}",
-            path.display()
-        )
-    })?;
-    for suite in &bundle.suites {
-        publish(
-            &path.join(suite.subdir),
-            &suite.inputs_json,
-            &suite.results_json,
-            &suite.summary_md,
-        )?;
-    }
-    for (name, content) in [
-        ("inputs.json", bundle.aggregate_inputs_json.as_str()),
-        ("results.json", bundle.aggregate_results_json.as_str()),
-        ("summary.md", bundle.aggregate_summary_md.as_str()),
-        ("manifest.json", bundle.manifest_json.as_str()),
-    ] {
-        write_new_file(&path.join(name), content.as_bytes())?;
-    }
-    write_new_file(&path.join("COMPLETE"), &[])?;
-    Ok(())
-}
-
-fn publish_batch6_suite(path: &Path, bundle: &batch6::Batch6Bundle) -> Result<(), String> {
-    fs::create_dir(path).map_err(|error| {
-        format!(
-            "cannot create new output directory {}: {error}",
-            path.display()
-        )
-    })?;
-    for suite in &bundle.suites {
-        publish(
-            &path.join(suite.subdir),
-            &suite.inputs_json,
-            &suite.results_json,
-            &suite.summary_md,
-        )?;
-    }
-    for (name, content) in [
-        ("inputs.json", bundle.aggregate_inputs_json.as_str()),
-        ("results.json", bundle.aggregate_results_json.as_str()),
-        ("summary.md", bundle.aggregate_summary_md.as_str()),
-        ("manifest.json", bundle.manifest_json.as_str()),
-    ] {
-        write_new_file(&path.join(name), content.as_bytes())?;
-    }
-    write_new_file(&path.join("COMPLETE"), &[])?;
-    Ok(())
-}
-
-fn publish_batch7_suite(path: &Path, bundle: &batch7::Batch7Bundle) -> Result<(), String> {
-    fs::create_dir(path).map_err(|error| {
-        format!(
-            "cannot create new output directory {}: {error}",
-            path.display()
-        )
-    })?;
-    for suite in &bundle.suites {
-        publish(
-            &path.join(suite.subdir),
-            &suite.inputs_json,
-            &suite.results_json,
-            &suite.summary_md,
-        )?;
-    }
-    for (name, content) in [
-        ("inputs.json", bundle.aggregate_inputs_json.as_str()),
-        ("results.json", bundle.aggregate_results_json.as_str()),
-        ("summary.md", bundle.aggregate_summary_md.as_str()),
-        ("manifest.json", bundle.manifest_json.as_str()),
-    ] {
-        write_new_file(&path.join(name), content.as_bytes())?;
-    }
-    write_new_file(&path.join("COMPLETE"), &[])?;
-    Ok(())
-}
-
-fn publish_batch8_suite(path: &Path, bundle: &batch8::Batch8Bundle) -> Result<(), String> {
-    fs::create_dir(path).map_err(|error| {
-        format!(
-            "cannot create new output directory {}: {error}",
-            path.display()
-        )
-    })?;
-    for suite in &bundle.suites {
-        publish(
-            &path.join(suite.subdir),
-            &suite.inputs_json,
-            &suite.results_json,
-            &suite.summary_md,
-        )?;
-    }
-    for (name, content) in [
-        ("inputs.json", bundle.aggregate_inputs_json.as_str()),
-        ("results.json", bundle.aggregate_results_json.as_str()),
-        ("summary.md", bundle.aggregate_summary_md.as_str()),
-        ("manifest.json", bundle.manifest_json.as_str()),
-    ] {
-        write_new_file(&path.join(name), content.as_bytes())?;
-    }
-    write_new_file(&path.join("COMPLETE"), &[])?;
-    Ok(())
-}
-
-fn publish_batch9_suite(path: &Path, bundle: &batch9::Batch9Bundle) -> Result<(), String> {
+fn publish_batch_suite(path: &Path, bundle: &batch_common::BatchBundle) -> Result<(), String> {
     fs::create_dir(path).map_err(|error| {
         format!(
             "cannot create new output directory {}: {error}",
@@ -931,7 +742,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch2Suite(path) => {
             let bundle = batch2::run_all()?;
-            publish_batch2_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::RsiBench(path) => {
@@ -1016,7 +827,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch3Suite(path) => {
             let bundle = batch3::run_all()?;
-            publish_batch3_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::MtpDecoder(path) => {
@@ -1101,7 +912,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch4Suite(path) => {
             let bundle = batch4::run_all()?;
-            publish_batch4_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::QsaStateCoherence(path) => {
@@ -1202,7 +1013,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch5Suite(path) => {
             let bundle = batch5::run_all()?;
-            publish_batch5_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::AdvSpecReasoning(path) => {
@@ -1295,7 +1106,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch6Suite(path) => {
             let bundle = batch6::run_all()?;
-            publish_batch6_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::DisaggKvTransfer(path) => {
@@ -1396,7 +1207,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch7Suite(path) => {
             let bundle = batch7::run_all()?;
-            publish_batch7_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::PdlBreakableGraphs(path) => {
@@ -1489,7 +1300,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch8Suite(path) => {
             let bundle = batch8::run_all()?;
-            publish_batch8_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::LinkSparseAttention(path) => {
@@ -1582,7 +1393,7 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::Batch9Suite(path) => {
             let bundle = batch9::run_all()?;
-            publish_batch9_suite(&path, &bundle)?;
+            publish_batch_suite(&path, &bundle)?;
             Ok(bundle.aggregate_summary_md)
         }
         Command::ActivationInjectionControls(path) => {
