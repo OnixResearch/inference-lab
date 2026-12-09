@@ -3619,10 +3619,10 @@ pub fn parse_batch_jitter_input_json(raw: &str) -> Result<BatchJitterAuditInput,
         let task_id = get_str(o, "task_id")
             .map_err(|e| format!("observations[{idx}]: {e}"))?
             .to_string();
-        let batch_size_opt = get_opt_usize(o, "batch_size")
-            .map_err(|e| format!("observations[{idx}]: {e}"))?;
-        let tier_str_opt = get_opt_str(o, "tier")
-            .map_err(|e| format!("observations[{idx}]: {e}"))?;
+        let batch_size_opt =
+            get_opt_usize(o, "batch_size").map_err(|e| format!("observations[{idx}]: {e}"))?;
+        let tier_str_opt =
+            get_opt_str(o, "tier").map_err(|e| format!("observations[{idx}]: {e}"))?;
         let tier = match (batch_size_opt, tier_str_opt) {
             (Some(bs), Some(ts)) => {
                 let from_bs = BatchConcurrencyTier::from_batch_size(bs)
@@ -3667,9 +3667,9 @@ pub fn parse_batch_jitter_input_json(raw: &str) -> Result<BatchJitterAuditInput,
             }
             let mut token_ids = Vec::with_capacity(tok_arr.len());
             for (t_idx, tv) in tok_arr.iter().enumerate() {
-                let tid = tv.as_u64().map_err(|e| {
-                    format!("observations[{idx}].output_token_ids[{t_idx}]: {e}")
-                })?;
+                let tid = tv
+                    .as_u64()
+                    .map_err(|e| format!("observations[{idx}].output_token_ids[{t_idx}]: {e}"))?;
                 token_ids.push(tid);
             }
             sha256_token_ids(&token_ids)
@@ -4870,16 +4870,28 @@ mod tests {
         }"#;
         let div_parsed = parse_batch_jitter_input_json(div_json).expect("valid divergent payload");
         let div_rep = audit_batch_jitter(&div_parsed);
-        assert_eq!(div_rep.verdict, BatchJitterVerdict::FailBatchJitterDivergence);
-        assert!(div_rep.error_codes.contains(&BatchJitterErrorCode::TokenDivergence));
-        assert!(div_rep.error_codes.contains(&BatchJitterErrorCode::LogitMaxAbsExceeded));
+        assert_eq!(
+            div_rep.verdict,
+            BatchJitterVerdict::FailBatchJitterDivergence
+        );
+        assert!(div_rep
+            .error_codes
+            .contains(&BatchJitterErrorCode::TokenDivergence));
+        assert!(div_rep
+            .error_codes
+            .contains(&BatchJitterErrorCode::LogitMaxAbsExceeded));
 
         // 3. Schema failure emits typed E_JITTER_SCHEMA_INVALID receipt
-        let bad_missing = r#"{"observations": [{"task_id": "t0", "batch_size": 1, "passed": true}]}"#;
-        let err = parse_batch_jitter_input_json(bad_missing).expect_err("missing output digest/tokens");
+        let bad_missing =
+            r#"{"observations": [{"task_id": "t0", "batch_size": 1, "passed": true}]}"#;
+        let err =
+            parse_batch_jitter_input_json(bad_missing).expect_err("missing output digest/tokens");
         let err_rep = invalid_batch_jitter_schema_report(err);
         assert_eq!(err_rep.verdict, BatchJitterVerdict::InvalidInput);
-        assert_eq!(err_rep.error_codes, vec![BatchJitterErrorCode::SchemaInvalid]);
+        assert_eq!(
+            err_rep.error_codes,
+            vec![BatchJitterErrorCode::SchemaInvalid]
+        );
         assert!(batch_jitter_report_to_json(&err_rep).contains("E_JITTER_SCHEMA_INVALID"));
 
         // 4. Conflicting batch_size vs tier fails closed

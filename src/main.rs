@@ -22,12 +22,13 @@ use inference_lab::{
     modular_check_routing, moe_spec_roofline, mtp_decoder, native_recurrent_bench, nemotron_spark,
     nemotron_ssm_rsi, nvfp4_mxfp8, nvme_coalescing, parasite_feature_control, pdl_breakable_graphs,
     perseus_mpk_rdma, phoenix_nano, power, proof_completion, qsa_state_coherence, quark_eval,
-    qwen35_neuron_steering, qwen38_longbook_gdn, qwen38_qsa, qwen38_quant, related_work, rsi_bench,
-    rwkv_ggml, rwkv_leaf, saber_dflash2_power, seed, serving_bench, serving_hill_climb,
-    silicon_codesign_audit, simplehc_mhc, spark_copydrafter, spark_engines, spark_kv_checkpoint,
-    spark_rdma_tp, sparse_moe, split_m2_p150, stage, structured_read, tensorlean_kernel_verify,
-    tiered_eval, tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
-    unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion,
+    qwen35_neuron_steering, qwen38_longbook_gdn, qwen38_qsa, qwen38_quant, qwen4_moe_qualify,
+    related_work, rsi_bench, rwkv_ggml, rwkv_leaf, saber_dflash2_power, seed, serving_bench,
+    serving_hill_climb, silicon_codesign_audit, simplehc_mhc, spark_copydrafter, spark_engines,
+    spark_kv_checkpoint, spark_rdma_tp, sparse_moe, split_m2_p150, stage, structured_read,
+    tensorlean_kernel_verify, theta_weight_space, tiered_eval, tkcc_hillclimb_profile, tokenizer,
+    trace, ttf_ternary_qwen, tufazip_online_codec, unlimited_ocr_longdoc, varloop_budget_protocol,
+    vision_infusion,
 };
 
 const HELP: &str = "\
@@ -163,6 +164,10 @@ Issue #96 commands:
 Nemotron-3.5-Lightning Hybrid Mamba-2 SSM & Dual-Spark RSI commands:
   nemotron-ssm-rsi        Batch-jitter audit (1,4,8), <10s delta hot-reload contract & Mamba-2 SSM-state snapshot/inject (supports --audit-batch-jitter / --bench-hot-reload / --validate-ssm-state with --input FILE.json)
 
+December 2026 External Model & Weight-Space Qualification commands:
+  qwen4-moe-qualify       Qwen4-35B-A3B (40L GDN+QSA+20B PLE) & Amazon-FMR/Ergo (1.1T) DGX Spark GB10 memory, tokenizer & vLLM readiness contract
+  theta-weight-space      Weight Space Labs Theta (200M/1B/3B) padded-window VAE & LoRA-delta reconstruction verifier (supports --verify-probe --input FILE.json)
+
 Default-off RSI-Lab upstream commands (require `--enable-experiment`):
   modular-check-routing   Prompt-locked E=3 modular routing, 0.0 birth drift & pure check-gated RWKV-7->Qwen3-8B escalation (Waves Y6-v2/Y6-v3/Y7)
   latent-soft-codec       Layer-0 256 B INT8+FP16 noise-projected soft-embedding codec (128x vs BF16) & F=0/32/128 filler-survival controls (Waves Z4/Z5/Z8)
@@ -285,6 +290,9 @@ enum Command {
     NemotronSsmAuditBatchJitter { input: PathBuf, out: PathBuf },
     NemotronSsmBenchHotReload { input: PathBuf, out: PathBuf },
     NemotronSsmValidateState { input: PathBuf, out: PathBuf },
+    Qwen4MoeQualify(PathBuf),
+    ThetaWeightSpace(PathBuf),
+    ThetaVerifyProbe { input: PathBuf, out: PathBuf },
     ModularCheckRouting(PathBuf),
     LatentSoftCodec(PathBuf),
 }
@@ -320,6 +328,29 @@ fn parse(args: &[String]) -> Result<Command, String> {
                     parse_nemotron_ssm_mode(mode_flag, PathBuf::from(p2), PathBuf::from(p1))
                 }
                 _ => Err("expected `nemotron-ssm-rsi <mode> --input FILE --out NEW_DIR`".into()),
+            }
+        }
+        [command, mode_flag, f1, p1, f2, p2]
+            if command == "theta-weight-space"
+                && mode_flag == "--verify-probe"
+                && !p1.is_empty()
+                && !p1.starts_with('-')
+                && !p2.is_empty()
+                && !p2.starts_with('-') =>
+        {
+            match (f1.as_str(), f2.as_str()) {
+                ("--input", "--out") => Ok(Command::ThetaVerifyProbe {
+                    input: PathBuf::from(p1),
+                    out: PathBuf::from(p2),
+                }),
+                ("--out", "--input") => Ok(Command::ThetaVerifyProbe {
+                    input: PathBuf::from(p2),
+                    out: PathBuf::from(p1),
+                }),
+                _ => Err(
+                    "expected `theta-weight-space --verify-probe --input FILE --out NEW_DIR`"
+                        .into(),
+                ),
             }
         }
         [command, flag1, path, flag2]
@@ -455,6 +486,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "batch9-suite" => Ok(Command::Batch9Suite(out)),
                 "activation-injection-controls" => Ok(Command::ActivationInjectionControls(out)),
                 "nemotron-ssm-rsi" => Ok(Command::NemotronSsmRsi(out)),
+                "qwen4-moe-qualify" => Ok(Command::Qwen4MoeQualify(out)),
+                "theta-weight-space" => Ok(Command::ThetaWeightSpace(out)),
                 "modular-check-routing" | "latent-soft-codec" => Err(format!(
                     "command `{command}` is default-off and requires `--enable-experiment`"
                 )),
@@ -1559,10 +1592,31 @@ fn run(command: Command) -> Result<String, String> {
         }
         Command::NemotronSsmAuditBatchJitter { .. }
         | Command::NemotronSsmBenchHotReload { .. }
-        | Command::NemotronSsmValidateState { .. } => Err(
-            "internal dispatch error: live nemotron-ssm-rsi modes must route via run_with_status"
+        | Command::NemotronSsmValidateState { .. }
+        | Command::ThetaVerifyProbe { .. } => Err(
+            "internal dispatch error: live verification modes must route via run_with_status"
                 .into(),
         ),
+        Command::Qwen4MoeQualify(path) => {
+            let report = qwen4_moe_qualify::run_default_qualification();
+            let inputs = qwen4_moe_qualify::inputs_json();
+            let results = qwen4_moe_qualify::results_json(&report);
+            let summary = qwen4_moe_qualify::summary_md(&report);
+            publish(&path, &inputs, &results, &summary)?;
+            Ok(summary)
+        }
+        Command::ThetaWeightSpace(path) => {
+            let suite = theta_weight_space::run_default_contract_suite();
+            let inputs = theta_weight_space::inputs_json(suite.report.backbone, false);
+            let results =
+                theta_weight_space::report_to_json(&suite.report, Some(&suite.negative_controls));
+            let summary = theta_weight_space::report_to_summary_md(
+                &suite.report,
+                Some(&suite.negative_controls),
+            );
+            publish(&path, &inputs, &results, &summary)?;
+            Ok(summary)
+        }
         Command::ModularCheckRouting(path) => {
             let report = modular_check_routing::run_harness(true)?;
             let inputs = modular_check_routing::inputs_json(&report);
@@ -1693,6 +1747,20 @@ fn run_with_status(command: Command) -> Result<RunOutcome, String> {
             );
             publish_with_manifest(&out, &inputs, &results, &summary, &manifest)?;
             if receipt.verdict.is_valid() {
+                Ok(RunOutcome::Accepted(summary))
+            } else {
+                Ok(RunOutcome::GateRejected(summary))
+            }
+        }
+        Command::ThetaVerifyProbe { input, out } => {
+            let raw = read_input_json(&input)?;
+            let parsed = theta_weight_space::parse_theta_probe_json(&raw)?;
+            let report = theta_weight_space::verify_theta_probe(&parsed, true);
+            let inputs = theta_weight_space::inputs_json(report.backbone, true);
+            let results = theta_weight_space::report_to_json(&report, None);
+            let summary = theta_weight_space::report_to_summary_md(&report, None);
+            publish(&out, &inputs, &results, &summary)?;
+            if report.overall_verdict.is_pass() {
                 Ok(RunOutcome::Accepted(summary))
             } else {
                 Ok(RunOutcome::GateRejected(summary))
@@ -1839,9 +1907,20 @@ mod tests {
             "batch9-suite",
             "activation-injection-controls",
             "nemotron-ssm-rsi",
+            "qwen4-moe-qualify",
+            "theta-weight-space",
         ] {
             assert!(parse(&[cmd.into(), "--out".into(), "out-dir".into()]).is_ok());
         }
+        assert!(parse(&[
+            "theta-weight-space".into(),
+            "--verify-probe".into(),
+            "--input".into(),
+            "probe.json".into(),
+            "--out".into(),
+            "out-dir".into(),
+        ])
+        .is_ok());
         for mode in [
             "--audit-batch-jitter",
             "--bench-hot-reload",
