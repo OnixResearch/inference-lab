@@ -165,7 +165,7 @@ Nemotron-3.5-Lightning Hybrid Mamba-2 SSM & Dual-Spark RSI commands:
   nemotron-ssm-rsi        Batch-jitter audit (1,4,8), <10s delta hot-reload contract & Mamba-2 SSM-state snapshot/inject (supports --audit-batch-jitter / --bench-hot-reload / --validate-ssm-state with --input FILE.json)
 
 December 2026 External Model & Weight-Space Qualification commands:
-  qwen4-moe-qualify       Qwen4-35B-A3B (40L GDN+QSA+20B PLE) & Amazon-FMR/Ergo (1.1T) DGX Spark GB10 memory, tokenizer & vLLM readiness contract
+  qwen4-moe-qualify       Qwen4-35B-A3B (40L GDN+QSA+20B PLE) & Amazon-FMR/Ergo (1.1T) DGX Spark GB10 memory, tokenizer & live-serve contract (supports --verify-live-serve --input FILE.json)
   theta-weight-space      Weight Space Labs Theta (200M/1B/3B) padded-window VAE, LoRA-delta & lineage verifier (supports --verify-probe / --verify-lineage with --input FILE.json)
 
 Default-off RSI-Lab upstream commands (require `--enable-experiment`):
@@ -291,6 +291,7 @@ enum Command {
     NemotronSsmBenchHotReload { input: PathBuf, out: PathBuf },
     NemotronSsmValidateState { input: PathBuf, out: PathBuf },
     Qwen4MoeQualify(PathBuf),
+    Qwen4VerifyLiveServe { input: PathBuf, out: PathBuf },
     ThetaWeightSpace(PathBuf),
     ThetaVerifyProbe { input: PathBuf, out: PathBuf },
     ThetaVerifyLineage { input: PathBuf, out: PathBuf },
@@ -330,6 +331,24 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 }
                 _ => Err("expected `nemotron-ssm-rsi <mode> --input FILE --out NEW_DIR`".into()),
             }
+        }
+        [command, mode_flag, f1, p1, f2, p2]
+            if command == "qwen4-moe-qualify"
+                && mode_flag == "--verify-live-serve"
+                && !p1.is_empty()
+                && !p1.starts_with('-')
+                && !p2.is_empty()
+                && !p2.starts_with('-') =>
+        {
+            let (input, out) = match (f1.as_str(), f2.as_str()) {
+                ("--input", "--out") => (PathBuf::from(p1), PathBuf::from(p2)),
+                ("--out", "--input") => (PathBuf::from(p2), PathBuf::from(p1)),
+                _ => return Err(
+                    "expected `qwen4-moe-qualify --verify-live-serve --input FILE --out NEW_DIR`"
+                        .into(),
+                ),
+            };
+            Ok(Command::Qwen4VerifyLiveServe { input, out })
         }
         [command, mode_flag, f1, p1, f2, p2]
             if command == "theta-weight-space"
@@ -1595,6 +1614,7 @@ fn run(command: Command) -> Result<String, String> {
         Command::NemotronSsmAuditBatchJitter { .. }
         | Command::NemotronSsmBenchHotReload { .. }
         | Command::NemotronSsmValidateState { .. }
+        | Command::Qwen4VerifyLiveServe { .. }
         | Command::ThetaVerifyProbe { .. }
         | Command::ThetaVerifyLineage { .. } => Err(
             "internal dispatch error: live verification modes must route via run_with_status"
@@ -1750,6 +1770,20 @@ fn run_with_status(command: Command) -> Result<RunOutcome, String> {
             );
             publish_with_manifest(&out, &inputs, &results, &summary, &manifest)?;
             if receipt.verdict.is_valid() {
+                Ok(RunOutcome::Accepted(summary))
+            } else {
+                Ok(RunOutcome::GateRejected(summary))
+            }
+        }
+        Command::Qwen4VerifyLiveServe { input, out } => {
+            let raw = read_input_json(&input)?;
+            let parsed = qwen4_moe_qualify::parse_qwen4_live_serve_json(&raw)?;
+            let report = qwen4_moe_qualify::verify_qwen4_live_serve(&parsed);
+            let inputs = qwen4_moe_qualify::live_serve_inputs_json(&parsed, &raw);
+            let results = qwen4_moe_qualify::live_serve_results_json(&report);
+            let summary = qwen4_moe_qualify::live_serve_summary_md(&report);
+            publish(&out, &inputs, &results, &summary)?;
+            if report.verdict.is_pass() {
                 Ok(RunOutcome::Accepted(summary))
             } else {
                 Ok(RunOutcome::GateRejected(summary))
@@ -1940,6 +1974,24 @@ mod tests {
             ])
             .is_ok());
         }
+        assert!(parse(&[
+            "qwen4-moe-qualify".into(),
+            "--verify-live-serve".into(),
+            "--input".into(),
+            "live.json".into(),
+            "--out".into(),
+            "out-dir".into(),
+        ])
+        .is_ok());
+        assert!(parse(&[
+            "qwen4-moe-qualify".into(),
+            "--verify-live-serve".into(),
+            "--out".into(),
+            "out-dir".into(),
+            "--input".into(),
+            "live.json".into(),
+        ])
+        .is_ok());
         for mode in [
             "--audit-batch-jitter",
             "--bench-hot-reload",

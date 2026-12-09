@@ -21,16 +21,28 @@
 //!   `1.1T` total / `55B` active MoE (64 layers, 256 routed top-8 + 1 shared), `1,048,576` context,
 //!   `626.10 GB` MXFP4, `1.17 TB` MXFP8, `2.22 TB` BF16.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as FmtWrite;
 
 use crate::drafting::{check_greedy_token_parity, GreedyParityResult};
-use crate::json::{finite_f64, opt_f64, quote};
+use crate::json::{finite_f64, opt_f64, quote, sha256_hex};
+use crate::json_parse::{
+    get_bool, get_f64, get_opt_f64, get_opt_str, get_required, get_str, get_u64, get_usize,
+    parse_json, JsonValue,
+};
 use crate::nemotron_ssm_rsi::BatchConcurrencyTier;
 use crate::provenance::{DigestRef, ExecutionClass, HardwareGate, OutcomeStatus};
 use crate::qwen38_longbook_gdn::{gdn_step, STATE_DIM};
 use crate::qwen38_qsa::QSA_BLOCK_SIZE;
 
 pub const MODULE_SCHEMA: &str = "inference-lab.qwen4-moe-qualify.v1";
+pub const LIVE_SERVE_SCHEMA: &str = "inference-lab.qwen4-live-serve.v1";
+pub const MAX_EFFORT_SWEEPS: usize = 8;
+pub const MAX_BATCH_PARITY_SAMPLES: usize = 256;
+pub const MAX_PARITY_TOKENS: usize = 16_384;
+pub const DEFAULT_MAX_LENGTH_STOP_RATE: f64 = 0.05;
+pub const DEFAULT_POST_SHUTDOWN_LEAK_TOL_GIB: f64 = 4.0;
+pub const DEFAULT_MAX_TOKEN_DIVERGENCE_RATE: f64 = 0.05;
 
 // Pinned Qwen4-35B-A3B architectural constants from `config.json` (rev c93e56b8…).
 pub const QWEN4_REPO: &str = "Qwen/Qwen4-35B-A3B";
@@ -955,6 +967,1047 @@ pub fn summary_md(report: &Qwen4QualifyReport) -> String {
             p.total_required_bytes as f64 / GIB as f64,
             p.budget_bytes as f64 / GIB as f64,
             p.verdict.as_str()
+        );
+    }
+    s
+}
+
+// ============================================================================
+// Live DGX Spark GB10 Serve Verification Contract (`--verify-live-serve`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReasoningEffortLevel {
+    None,
+    Low,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffortLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" => Ok(Self::None),
+            "low" => Ok(Self::Low),
+            "high" => Ok(Self::High),
+            "xhigh" => Ok(Self::XHigh),
+            other => Err(format!(
+                "unsupported reasoning_effort `{other}`: expected none/off, low, high, or xhigh"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qwen4KvCacheDtype {
+    Fp8,
+    Nvfp4,
+    Fp16,
+    Auto,
+}
+
+impl Qwen4KvCacheDtype {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp8 => "fp8",
+            Self::Nvfp4 => "nvfp4",
+            Self::Fp16 => "fp16",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fp8" | "fp8_e4m3" | "fp8_e5m2" => Ok(Self::Fp8),
+            "nvfp4" => Ok(Self::Nvfp4),
+            "fp16" | "bf16" => Ok(Self::Fp16),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "unsupported kv_cache_dtype `{other}`: expected fp8, nvfp4, fp16, or auto"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReasoningEffortSweepEntry {
+    pub effort: ReasoningEffortLevel,
+    pub prompts_evaluated: usize,
+    pub prompts_succeeded: usize,
+    pub mean_output_tokens: f64,
+    pub mean_reasoning_tokens: f64,
+    pub mean_answer_tokens: f64,
+    pub throughput_tok_s: f64,
+    pub length_stopped_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchParitySample {
+    pub prompt_id: String,
+    pub b1_token_ids: Vec<u32>,
+    pub b4_token_ids: Vec<u32>,
+    pub b1_text_sha256: String,
+    pub b4_text_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qwen4LiveServePayload {
+    pub schema: String,
+    pub model_repo: String,
+    pub model_revision: String,
+    pub image_tag: String,
+    pub image_digest: String,
+    pub vllm_version: String,
+    pub device_name: String,
+    pub driver_version: String,
+    pub kv_cache_dtype: Qwen4KvCacheDtype,
+    pub language_model_only: bool,
+    pub lora_requested: bool,
+    pub lora_supported: bool,
+    pub lora_detail: String,
+    pub mtp_enabled: bool,
+    pub mtp_num_speculative_tokens: u64,
+    pub boot_seconds: f64,
+    pub engine_ready_timeout_s: u64,
+    pub idle_ram_gib: f64,
+    pub resident_ram_gib: f64,
+    pub post_shutdown_ram_gib: f64,
+    pub custody_memory_max_gib: f64,
+    pub max_token_divergence_rate: f64,
+    pub effort_sweeps: Vec<ReasoningEffortSweepEntry>,
+    pub batch_parity: Vec<BatchParitySample>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveServeVerdict {
+    PassLiveGb10Qualified,
+    FailCustodyOrCleanup,
+    FailBootOrTimeout,
+    FailEffortSweep,
+    FailBatchParityDivergence,
+    FailInvalidPayload,
+}
+
+impl LiveServeVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PassLiveGb10Qualified => "pass_live_gb10_qualified",
+            Self::FailCustodyOrCleanup => "fail_custody_or_cleanup",
+            Self::FailBootOrTimeout => "fail_boot_or_timeout",
+            Self::FailEffortSweep => "fail_effort_sweep",
+            Self::FailBatchParityDivergence => "fail_batch_parity_divergence",
+            Self::FailInvalidPayload => "fail_invalid_payload",
+        }
+    }
+
+    pub const fn is_pass(self) -> bool {
+        matches!(self, Self::PassLiveGb10Qualified)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchParityEval {
+    pub prompt_id: String,
+    pub parity: GreedyParityResult,
+    pub text_sha_match: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Qwen4LiveServeReport {
+    pub execution_class: ExecutionClass,
+    pub hardware_gate: HardwareGate,
+    pub model_repo: String,
+    pub model_revision: String,
+    pub image_tag: String,
+    pub image_digest: String,
+    pub vllm_version: String,
+    pub device_name: String,
+    pub driver_version: String,
+    pub kv_cache_dtype: Qwen4KvCacheDtype,
+    pub language_model_only: bool,
+    pub lora_requested: bool,
+    pub lora_supported: bool,
+    pub lora_detail: String,
+    pub mtp_enabled: bool,
+    pub mtp_num_speculative_tokens: u64,
+    pub boot_seconds: f64,
+    pub engine_ready_timeout_s: u64,
+    pub idle_ram_gib: f64,
+    pub resident_ram_gib: f64,
+    pub resident_delta_gib: f64,
+    pub post_shutdown_ram_gib: f64,
+    pub post_shutdown_leak_gib: f64,
+    pub custody_memory_max_gib: f64,
+    pub effort_sweeps: Vec<ReasoningEffortSweepEntry>,
+    pub effort_conciseness_monotonic: bool,
+    pub batch_parity_evals: Vec<BatchParityEval>,
+    pub exact_parity_prompts: usize,
+    pub total_parity_prompts: usize,
+    pub token_divergence_rate: f64,
+    pub length_stopped_rate: f64,
+    pub verdict: LiveServeVerdict,
+    pub reason: String,
+    pub report_digest: DigestRef,
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_token_id_array(val: &JsonValue, field_name: &str) -> Result<Vec<u32>, String> {
+    let arr = val
+        .as_array()
+        .map_err(|e| format!("field `{field_name}`: {e}"))?;
+    if arr.len() > MAX_PARITY_TOKENS {
+        return Err(format!(
+            "field `{field_name}` length {} exceeds MAX_PARITY_TOKENS ({MAX_PARITY_TOKENS})",
+            arr.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let raw = item
+            .as_u64()
+            .map_err(|e| format!("field `{field_name}[{idx}]`: {e}"))?;
+        let id = u32::try_from(raw)
+            .map_err(|_| format!("field `{field_name}[{idx}]` exceeds u32::MAX: {raw}"))?;
+        out.push(id);
+    }
+    Ok(out)
+}
+
+pub fn parse_qwen4_live_serve_json(raw: &str) -> Result<Qwen4LiveServePayload, String> {
+    let root_val = parse_json(raw)?;
+    let root = root_val.as_object()?;
+    let schema = get_opt_str(root, "schema")?
+        .unwrap_or(LIVE_SERVE_SCHEMA)
+        .to_string();
+    let model_repo = get_str(root, "model_repo")?.to_string();
+    let model_revision = get_str(root, "model_revision")?.to_string();
+    let image_tag = get_str(root, "image_tag")?.to_string();
+    let image_digest = get_opt_str(root, "image_digest")?.unwrap_or("").to_string();
+    let vllm_version = get_str(root, "vllm_version")?.to_string();
+    let device_name = get_str(root, "device_name")?.to_string();
+    let driver_version = get_str(root, "driver_version")?.to_string();
+    let kv_cache_dtype = Qwen4KvCacheDtype::parse_str(get_str(root, "kv_cache_dtype")?)?;
+    let language_model_only = get_bool(root, "language_model_only")?;
+    let lora_requested = get_bool(root, "lora_requested")?;
+    let lora_supported = get_bool(root, "lora_supported")?;
+    let lora_detail = get_opt_str(root, "lora_detail")?.unwrap_or("").to_string();
+    let mtp_enabled = get_bool(root, "mtp_enabled")?;
+    let mtp_num_speculative_tokens = get_u64(root, "mtp_num_speculative_tokens")?;
+    let boot_seconds = get_f64(root, "boot_seconds")?;
+    let engine_ready_timeout_s = get_u64(root, "engine_ready_timeout_s")?;
+    let idle_ram_gib = get_f64(root, "idle_ram_gib")?;
+    let resident_ram_gib = get_f64(root, "resident_ram_gib")?;
+    let post_shutdown_ram_gib = get_f64(root, "post_shutdown_ram_gib")?;
+    let custody_memory_max_gib = get_f64(root, "custody_memory_max_gib")?;
+    let max_token_divergence_rate = get_opt_f64(root, "max_token_divergence_rate")?
+        .unwrap_or(DEFAULT_MAX_TOKEN_DIVERGENCE_RATE);
+
+    let sweeps_val = get_required(root, "effort_sweeps")?
+        .as_array()
+        .map_err(|e| format!("field `effort_sweeps`: {e}"))?;
+    if sweeps_val.len() > MAX_EFFORT_SWEEPS {
+        return Err(format!(
+            "effort_sweeps length {} exceeds MAX_EFFORT_SWEEPS ({MAX_EFFORT_SWEEPS})",
+            sweeps_val.len()
+        ));
+    }
+    let mut effort_sweeps = Vec::with_capacity(sweeps_val.len());
+    for (idx, item) in sweeps_val.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .map_err(|e| format!("effort_sweeps[{idx}]: {e}"))?;
+        effort_sweeps.push(ReasoningEffortSweepEntry {
+            effort: ReasoningEffortLevel::parse_str(get_str(obj, "effort")?)?,
+            prompts_evaluated: get_usize(obj, "prompts_evaluated")?,
+            prompts_succeeded: get_usize(obj, "prompts_succeeded")?,
+            mean_output_tokens: get_f64(obj, "mean_output_tokens")?,
+            mean_reasoning_tokens: get_f64(obj, "mean_reasoning_tokens")?,
+            mean_answer_tokens: get_f64(obj, "mean_answer_tokens")?,
+            throughput_tok_s: get_f64(obj, "throughput_tok_s")?,
+            length_stopped_count: get_usize(obj, "length_stopped_count")?,
+        });
+    }
+
+    let parity_val = get_required(root, "batch_parity")?
+        .as_array()
+        .map_err(|e| format!("field `batch_parity`: {e}"))?;
+    if parity_val.len() > MAX_BATCH_PARITY_SAMPLES {
+        return Err(format!(
+            "batch_parity length {} exceeds MAX_BATCH_PARITY_SAMPLES ({MAX_BATCH_PARITY_SAMPLES})",
+            parity_val.len()
+        ));
+    }
+    let mut batch_parity = Vec::with_capacity(parity_val.len());
+    for (idx, item) in parity_val.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .map_err(|e| format!("batch_parity[{idx}]: {e}"))?;
+        batch_parity.push(BatchParitySample {
+            prompt_id: get_str(obj, "prompt_id")?.to_string(),
+            b1_token_ids: parse_token_id_array(get_required(obj, "b1_token_ids")?, "b1_token_ids")?,
+            b4_token_ids: parse_token_id_array(get_required(obj, "b4_token_ids")?, "b4_token_ids")?,
+            b1_text_sha256: get_str(obj, "b1_text_sha256")?.to_string(),
+            b4_text_sha256: get_str(obj, "b4_text_sha256")?.to_string(),
+        });
+    }
+
+    Ok(Qwen4LiveServePayload {
+        schema,
+        model_repo,
+        model_revision,
+        image_tag,
+        image_digest,
+        vllm_version,
+        device_name,
+        driver_version,
+        kv_cache_dtype,
+        language_model_only,
+        lora_requested,
+        lora_supported,
+        lora_detail,
+        mtp_enabled,
+        mtp_num_speculative_tokens,
+        boot_seconds,
+        engine_ready_timeout_s,
+        idle_ram_gib,
+        resident_ram_gib,
+        post_shutdown_ram_gib,
+        custody_memory_max_gib,
+        max_token_divergence_rate,
+        effort_sweeps,
+        batch_parity,
+    })
+}
+
+fn contains_host_path(s: &str) -> bool {
+    s.contains("/home/") || s.contains("/Users/")
+}
+
+#[must_use]
+pub fn verify_qwen4_live_serve(payload: &Qwen4LiveServePayload) -> Qwen4LiveServeReport {
+    let resident_delta_gib =
+        if payload.resident_ram_gib.is_finite() && payload.idle_ram_gib.is_finite() {
+            (payload.resident_ram_gib - payload.idle_ram_gib).max(0.0)
+        } else {
+            0.0
+        };
+    let post_shutdown_leak_gib =
+        if payload.post_shutdown_ram_gib.is_finite() && payload.idle_ram_gib.is_finite() {
+            (payload.post_shutdown_ram_gib - payload.idle_ram_gib).max(0.0)
+        } else {
+            0.0
+        };
+
+    let make_report = |verdict: LiveServeVerdict,
+                       reason: String,
+                       effort_conciseness_monotonic: bool,
+                       batch_parity_evals: Vec<BatchParityEval>,
+                       exact_parity_prompts: usize,
+                       total_parity_prompts: usize,
+                       token_divergence_rate: f64,
+                       length_stopped_rate: f64| {
+        let digest_src = format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            payload.schema,
+            payload.model_repo,
+            payload.model_revision,
+            payload.vllm_version,
+            verdict.as_str(),
+            exact_parity_prompts,
+            total_parity_prompts
+        );
+        Qwen4LiveServeReport {
+            execution_class: ExecutionClass::BoundedContractHarness,
+            hardware_gate: HardwareGate {
+                target_hardware: payload.device_name.clone(),
+                status: ExecutionClass::BoundedContractHarness,
+                reason: "Verified live GB10 Qwen4-35B-A3B serve receipt against fail-closed memory, effort-sweep, and B1/B4 greedy parity contract".into(),
+            },
+            model_repo: payload.model_repo.clone(),
+            model_revision: payload.model_revision.clone(),
+            image_tag: payload.image_tag.clone(),
+            image_digest: payload.image_digest.clone(),
+            vllm_version: payload.vllm_version.clone(),
+            device_name: payload.device_name.clone(),
+            driver_version: payload.driver_version.clone(),
+            kv_cache_dtype: payload.kv_cache_dtype,
+            language_model_only: payload.language_model_only,
+            lora_requested: payload.lora_requested,
+            lora_supported: payload.lora_supported,
+            lora_detail: payload.lora_detail.clone(),
+            mtp_enabled: payload.mtp_enabled,
+            mtp_num_speculative_tokens: payload.mtp_num_speculative_tokens,
+            boot_seconds: payload.boot_seconds,
+            engine_ready_timeout_s: payload.engine_ready_timeout_s,
+            idle_ram_gib: payload.idle_ram_gib,
+            resident_ram_gib: payload.resident_ram_gib,
+            resident_delta_gib,
+            post_shutdown_ram_gib: payload.post_shutdown_ram_gib,
+            post_shutdown_leak_gib,
+            custody_memory_max_gib: payload.custody_memory_max_gib,
+            effort_sweeps: payload.effort_sweeps.clone(),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+            verdict,
+            reason,
+            report_digest: DigestRef::sha256(digest_src.as_bytes()),
+        }
+    };
+
+    // 1. Structural & numeric validity (fail-closed)
+    if payload.schema != LIVE_SERVE_SCHEMA {
+        return make_report(
+            LiveServeVerdict::FailInvalidPayload,
+            format!(
+                "unsupported schema `{}` (expected `{LIVE_SERVE_SCHEMA}`)",
+                payload.schema
+            ),
+            false,
+            Vec::new(),
+            0,
+            0,
+            1.0,
+            1.0,
+        );
+    }
+    let required_strings = [
+        payload.model_repo.as_str(),
+        payload.model_revision.as_str(),
+        payload.image_tag.as_str(),
+        payload.vllm_version.as_str(),
+        payload.device_name.as_str(),
+        payload.driver_version.as_str(),
+    ];
+    if required_strings.iter().any(|s| s.trim().is_empty()) {
+        return make_report(
+            LiveServeVerdict::FailInvalidPayload,
+            "one or more required metadata strings are empty".into(),
+            false,
+            Vec::new(),
+            0,
+            0,
+            1.0,
+            1.0,
+        );
+    }
+    if required_strings
+        .iter()
+        .chain([payload.lora_detail.as_str(), payload.image_digest.as_str()].iter())
+        .any(|s| contains_host_path(s))
+    {
+        return make_report(
+            LiveServeVerdict::FailInvalidPayload,
+            "host-local path leaked into live-serve receipt metadata".into(),
+            false,
+            Vec::new(),
+            0,
+            0,
+            1.0,
+            1.0,
+        );
+    }
+    let scalars = [
+        payload.boot_seconds,
+        payload.idle_ram_gib,
+        payload.resident_ram_gib,
+        payload.post_shutdown_ram_gib,
+        payload.custody_memory_max_gib,
+        payload.max_token_divergence_rate,
+    ];
+    if scalars.iter().any(|v| !v.is_finite())
+        || payload.boot_seconds <= 0.0
+        || payload.idle_ram_gib < 0.0
+        || payload.resident_ram_gib <= 0.0
+        || payload.post_shutdown_ram_gib < 0.0
+        || payload.custody_memory_max_gib <= 0.0
+        || payload.max_token_divergence_rate < 0.0
+        || payload.max_token_divergence_rate > 1.0
+    {
+        return make_report(
+            LiveServeVerdict::FailInvalidPayload,
+            "non-finite or out-of-range scalar metric in live-serve receipt".into(),
+            false,
+            Vec::new(),
+            0,
+            0,
+            1.0,
+            1.0,
+        );
+    }
+    if payload.effort_sweeps.is_empty()
+        || payload.effort_sweeps.len() > MAX_EFFORT_SWEEPS
+        || payload.batch_parity.is_empty()
+        || payload.batch_parity.len() > MAX_BATCH_PARITY_SAMPLES
+    {
+        return make_report(
+            LiveServeVerdict::FailInvalidPayload,
+            "effort_sweeps or batch_parity empty or exceeds bounded capacity".into(),
+            false,
+            Vec::new(),
+            0,
+            0,
+            1.0,
+            1.0,
+        );
+    }
+
+    // Validate effort sweeps
+    let mut seen_efforts = BTreeSet::new();
+    let mut total_prompts: usize = 0;
+    let mut total_length_stopped: usize = 0;
+    let mut none_tokens: Option<f64> = None;
+    let mut low_tokens: Option<f64> = None;
+    let mut high_tokens: Option<f64> = None;
+    for sweep in &payload.effort_sweeps {
+        if !seen_efforts.insert(sweep.effort) {
+            return make_report(
+                LiveServeVerdict::FailInvalidPayload,
+                format!("duplicate reasoning_effort `{}`", sweep.effort.as_str()),
+                false,
+                Vec::new(),
+                0,
+                0,
+                1.0,
+                1.0,
+            );
+        }
+        let s_floats = [
+            sweep.mean_output_tokens,
+            sweep.mean_reasoning_tokens,
+            sweep.mean_answer_tokens,
+            sweep.throughput_tok_s,
+        ];
+        if s_floats.iter().any(|v| !v.is_finite() || *v < 0.0)
+            || sweep.prompts_evaluated == 0
+            || sweep.prompts_succeeded > sweep.prompts_evaluated
+            || sweep.length_stopped_count > sweep.prompts_evaluated
+        {
+            return make_report(
+                LiveServeVerdict::FailInvalidPayload,
+                format!(
+                    "invalid effort sweep metrics for `{}`",
+                    sweep.effort.as_str()
+                ),
+                false,
+                Vec::new(),
+                0,
+                0,
+                1.0,
+                1.0,
+            );
+        }
+        total_prompts = total_prompts.saturating_add(sweep.prompts_evaluated);
+        total_length_stopped = total_length_stopped.saturating_add(sweep.length_stopped_count);
+        match sweep.effort {
+            ReasoningEffortLevel::None => none_tokens = Some(sweep.mean_output_tokens),
+            ReasoningEffortLevel::Low => low_tokens = Some(sweep.mean_output_tokens),
+            ReasoningEffortLevel::High => high_tokens = Some(sweep.mean_output_tokens),
+            ReasoningEffortLevel::XHigh => {}
+        }
+    }
+    let length_stopped_rate = if total_prompts == 0 {
+        1.0
+    } else {
+        (total_length_stopped as f64) / (total_prompts as f64)
+    };
+    let effort_conciseness_monotonic = match (none_tokens, low_tokens, high_tokens) {
+        (Some(n), Some(l), Some(h)) => n <= h && l <= h * 1.10,
+        (Some(n), None, Some(h)) => n <= h,
+        _ => false,
+    };
+
+    // Validate & evaluate batch parity samples using shared `drafting::check_greedy_token_parity`
+    let mut seen_prompts = BTreeSet::new();
+    let mut batch_parity_evals = Vec::with_capacity(payload.batch_parity.len());
+    let mut exact_parity_prompts: usize = 0;
+    for sample in &payload.batch_parity {
+        if sample.prompt_id.trim().is_empty()
+            || contains_host_path(&sample.prompt_id)
+            || !seen_prompts.insert(sample.prompt_id.as_str())
+            || sample.b1_token_ids.is_empty()
+            || sample.b4_token_ids.is_empty()
+            || sample.b1_token_ids.len() > MAX_PARITY_TOKENS
+            || sample.b4_token_ids.len() > MAX_PARITY_TOKENS
+            || !is_valid_sha256_hex(&sample.b1_text_sha256)
+            || !is_valid_sha256_hex(&sample.b4_text_sha256)
+        {
+            return make_report(
+                LiveServeVerdict::FailInvalidPayload,
+                format!("invalid batch_parity sample `{}`", sample.prompt_id),
+                effort_conciseness_monotonic,
+                Vec::new(),
+                0,
+                0,
+                1.0,
+                length_stopped_rate,
+            );
+        }
+        let parity = check_greedy_token_parity(
+            &sample.prompt_id,
+            &sample.b1_token_ids,
+            &sample.b4_token_ids,
+            &[],
+            false,
+        );
+        let text_sha_match = sample.b1_text_sha256 == sample.b4_text_sha256;
+        if parity.exact_match && text_sha_match {
+            exact_parity_prompts += 1;
+        }
+        batch_parity_evals.push(BatchParityEval {
+            prompt_id: sample.prompt_id.clone(),
+            parity,
+            text_sha_match,
+        });
+    }
+    let total_parity_prompts = batch_parity_evals.len();
+    let token_divergence_rate = 1.0 - (exact_parity_prompts as f64) / (total_parity_prompts as f64);
+
+    // 2. Boot & GB10 timeout floor gate
+    if payload.engine_ready_timeout_s < QWEN4_MIN_VLLM_READY_TIMEOUT_S {
+        return make_report(
+            LiveServeVerdict::FailBootOrTimeout,
+            format!(
+                "engine_ready_timeout_s {} < GB10 floor {}",
+                payload.engine_ready_timeout_s, QWEN4_MIN_VLLM_READY_TIMEOUT_S
+            ),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+        );
+    }
+    if payload.boot_seconds > payload.engine_ready_timeout_s as f64 {
+        return make_report(
+            LiveServeVerdict::FailBootOrTimeout,
+            format!(
+                "boot_seconds {:.1} exceeded engine_ready_timeout_s {}",
+                payload.boot_seconds, payload.engine_ready_timeout_s
+            ),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+        );
+    }
+
+    // 3. Memory custody & post-shutdown cleanup gate
+    let spark_usable_gib = SPARK_USABLE_RAM_BYTES as f64 / GIB as f64;
+    if resident_delta_gib > payload.custody_memory_max_gib
+        || payload.resident_ram_gib > spark_usable_gib
+    {
+        return make_report(
+            LiveServeVerdict::FailCustodyOrCleanup,
+            format!(
+                "resident_ram_gib {:.2} (delta {:.2} GiB) exceeded custody cap {:.2} GiB / Spark usable {:.1} GiB",
+                payload.resident_ram_gib,
+                resident_delta_gib,
+                payload.custody_memory_max_gib,
+                spark_usable_gib
+            ),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+        );
+    }
+    if post_shutdown_leak_gib > DEFAULT_POST_SHUTDOWN_LEAK_TOL_GIB {
+        return make_report(
+            LiveServeVerdict::FailCustodyOrCleanup,
+            format!(
+                "post_shutdown_ram_gib {:.2} leaked {:.2} GiB above idle {:.2} GiB (tol {:.1} GiB)",
+                payload.post_shutdown_ram_gib,
+                post_shutdown_leak_gib,
+                payload.idle_ram_gib,
+                DEFAULT_POST_SHUTDOWN_LEAK_TOL_GIB
+            ),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+        );
+    }
+
+    // 4. Effort sweep completeness, throughput & <=5% length-stop gate
+    let has_required_efforts = seen_efforts.contains(&ReasoningEffortLevel::None)
+        && seen_efforts.contains(&ReasoningEffortLevel::Low)
+        && seen_efforts.contains(&ReasoningEffortLevel::High);
+    if !has_required_efforts {
+        return make_report(
+            LiveServeVerdict::FailEffortSweep,
+            "effort_sweeps must include none/off, low, and high reasoning_effort levels".into(),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+        );
+    }
+    for sweep in &payload.effort_sweeps {
+        if sweep.prompts_succeeded < sweep.prompts_evaluated || sweep.throughput_tok_s <= 0.0 {
+            return make_report(
+                LiveServeVerdict::FailEffortSweep,
+                format!(
+                    "effort `{}` incomplete ({}/{}) or zero throughput ({:.2} tok/s)",
+                    sweep.effort.as_str(),
+                    sweep.prompts_succeeded,
+                    sweep.prompts_evaluated,
+                    sweep.throughput_tok_s
+                ),
+                effort_conciseness_monotonic,
+                batch_parity_evals,
+                exact_parity_prompts,
+                total_parity_prompts,
+                token_divergence_rate,
+                length_stopped_rate,
+            );
+        }
+    }
+    if length_stopped_rate > DEFAULT_MAX_LENGTH_STOP_RATE {
+        return make_report(
+            LiveServeVerdict::FailEffortSweep,
+            format!(
+                "length_stopped_rate {:.3} exceeded {:.2} cap",
+                length_stopped_rate, DEFAULT_MAX_LENGTH_STOP_RATE
+            ),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+        );
+    }
+
+    // 5. B1 vs B4 greedy token-ID parity gate
+    if token_divergence_rate > payload.max_token_divergence_rate {
+        return make_report(
+            LiveServeVerdict::FailBatchParityDivergence,
+            format!(
+                "B1 vs B4 greedy parity {}/{} (divergence {:.3} > cap {:.3})",
+                exact_parity_prompts,
+                total_parity_prompts,
+                token_divergence_rate,
+                payload.max_token_divergence_rate
+            ),
+            effort_conciseness_monotonic,
+            batch_parity_evals,
+            exact_parity_prompts,
+            total_parity_prompts,
+            token_divergence_rate,
+            length_stopped_rate,
+        );
+    }
+
+    make_report(
+        LiveServeVerdict::PassLiveGb10Qualified,
+        format!(
+            "boot={:.1}s, resident={:.2}GiB (delta={:.2}GiB <= {:.1}GiB), cleanup_leak={:.2}GiB, B1/B4 parity={}/{}, lora_supported={}",
+            payload.boot_seconds,
+            payload.resident_ram_gib,
+            resident_delta_gib,
+            payload.custody_memory_max_gib,
+            post_shutdown_leak_gib,
+            exact_parity_prompts,
+            total_parity_prompts,
+            payload.lora_supported
+        ),
+        effort_conciseness_monotonic,
+        batch_parity_evals,
+        exact_parity_prompts,
+        total_parity_prompts,
+        token_divergence_rate,
+        length_stopped_rate,
+    )
+}
+
+#[must_use]
+pub fn live_serve_inputs_json(payload: &Qwen4LiveServePayload, raw_input: &str) -> String {
+    let input_sha = sha256_hex(raw_input.as_bytes());
+    format!(
+        "{{\n  \"schema\": {},\n  \"model_repo\": {},\n  \"model_revision\": {},\n  \"image_tag\": {},\n  \"vllm_version\": {},\n  \"device_name\": {},\n  \"input_sha256\": {},\n  \"input_bytes\": {}\n}}\n",
+        quote(LIVE_SERVE_SCHEMA),
+        quote(&payload.model_repo),
+        quote(&payload.model_revision),
+        quote(&payload.image_tag),
+        quote(&payload.vllm_version),
+        quote(&payload.device_name),
+        quote(&input_sha),
+        raw_input.len(),
+    )
+}
+
+#[must_use]
+pub fn live_serve_results_json(report: &Qwen4LiveServeReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema\": {},", quote(LIVE_SERVE_SCHEMA));
+    let _ = writeln!(
+        out,
+        "  \"execution_class\": {},",
+        quote(report.execution_class.as_str())
+    );
+    let _ = writeln!(
+        out,
+        "  \"hardware_gate\": {},",
+        report.hardware_gate.to_json()
+    );
+    let _ = writeln!(out, "  \"verdict\": {},", quote(report.verdict.as_str()));
+    let _ = writeln!(out, "  \"reason\": {},", quote(&report.reason));
+    let _ = writeln!(out, "  \"model_repo\": {},", quote(&report.model_repo));
+    let _ = writeln!(
+        out,
+        "  \"model_revision\": {},",
+        quote(&report.model_revision)
+    );
+    let _ = writeln!(out, "  \"image_tag\": {},", quote(&report.image_tag));
+    let _ = writeln!(out, "  \"image_digest\": {},", quote(&report.image_digest));
+    let _ = writeln!(out, "  \"vllm_version\": {},", quote(&report.vllm_version));
+    let _ = writeln!(out, "  \"device_name\": {},", quote(&report.device_name));
+    let _ = writeln!(
+        out,
+        "  \"driver_version\": {},",
+        quote(&report.driver_version)
+    );
+    let _ = writeln!(
+        out,
+        "  \"kv_cache_dtype\": {},",
+        quote(report.kv_cache_dtype.as_str())
+    );
+    let _ = writeln!(
+        out,
+        "  \"language_model_only\": {},",
+        report.language_model_only
+    );
+    let _ = writeln!(out, "  \"lora_requested\": {},", report.lora_requested);
+    let _ = writeln!(out, "  \"lora_supported\": {},", report.lora_supported);
+    let _ = writeln!(out, "  \"lora_detail\": {},", quote(&report.lora_detail));
+    let _ = writeln!(out, "  \"mtp_enabled\": {},", report.mtp_enabled);
+    let _ = writeln!(
+        out,
+        "  \"mtp_num_speculative_tokens\": {},",
+        report.mtp_num_speculative_tokens
+    );
+    let _ = writeln!(
+        out,
+        "  \"boot_seconds\": {},",
+        finite_f64(report.boot_seconds)
+    );
+    let _ = writeln!(
+        out,
+        "  \"engine_ready_timeout_s\": {},",
+        report.engine_ready_timeout_s
+    );
+    let _ = writeln!(
+        out,
+        "  \"idle_ram_gib\": {},",
+        finite_f64(report.idle_ram_gib)
+    );
+    let _ = writeln!(
+        out,
+        "  \"resident_ram_gib\": {},",
+        finite_f64(report.resident_ram_gib)
+    );
+    let _ = writeln!(
+        out,
+        "  \"resident_delta_gib\": {},",
+        finite_f64(report.resident_delta_gib)
+    );
+    let _ = writeln!(
+        out,
+        "  \"post_shutdown_ram_gib\": {},",
+        finite_f64(report.post_shutdown_ram_gib)
+    );
+    let _ = writeln!(
+        out,
+        "  \"post_shutdown_leak_gib\": {},",
+        finite_f64(report.post_shutdown_leak_gib)
+    );
+    let _ = writeln!(
+        out,
+        "  \"custody_memory_max_gib\": {},",
+        finite_f64(report.custody_memory_max_gib)
+    );
+    let _ = writeln!(
+        out,
+        "  \"effort_conciseness_monotonic\": {},",
+        report.effort_conciseness_monotonic
+    );
+    let _ = writeln!(
+        out,
+        "  \"length_stopped_rate\": {},",
+        finite_f64(report.length_stopped_rate)
+    );
+    let _ = writeln!(
+        out,
+        "  \"exact_parity_prompts\": {},",
+        report.exact_parity_prompts
+    );
+    let _ = writeln!(
+        out,
+        "  \"total_parity_prompts\": {},",
+        report.total_parity_prompts
+    );
+    let _ = writeln!(
+        out,
+        "  \"token_divergence_rate\": {},",
+        finite_f64(report.token_divergence_rate)
+    );
+    let _ = writeln!(out, "  \"effort_sweeps\": [");
+    for (idx, s) in report.effort_sweeps.iter().enumerate() {
+        let comma = if idx + 1 == report.effort_sweeps.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"effort\": {}, \"prompts_evaluated\": {}, \"prompts_succeeded\": {}, \"mean_output_tokens\": {}, \"mean_reasoning_tokens\": {}, \"mean_answer_tokens\": {}, \"throughput_tok_s\": {}, \"length_stopped_count\": {}}}{}",
+            quote(s.effort.as_str()),
+            s.prompts_evaluated,
+            s.prompts_succeeded,
+            finite_f64(s.mean_output_tokens),
+            finite_f64(s.mean_reasoning_tokens),
+            finite_f64(s.mean_answer_tokens),
+            finite_f64(s.throughput_tok_s),
+            s.length_stopped_count,
+            comma,
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(out, "  \"batch_parity\": [");
+    for (idx, b) in report.batch_parity_evals.iter().enumerate() {
+        let comma = if idx + 1 == report.batch_parity_evals.len() {
+            ""
+        } else {
+            ","
+        };
+        let first_div = match b.parity.first_mismatch_index {
+            Some(pos) => pos.to_string(),
+            None => "null".into(),
+        };
+        let matched_prefix = match b.parity.first_mismatch_index {
+            Some(pos) => pos,
+            None => b
+                .parity
+                .target_tokens
+                .len()
+                .min(b.parity.draft_assisted_tokens.len()),
+        };
+        let _ = writeln!(
+            out,
+            "    {{\"prompt_id\": {}, \"exact_match\": {}, \"text_sha_match\": {}, \"matched_prefix_tokens\": {}, \"b1_len\": {}, \"b4_len\": {}, \"first_divergence_idx\": {}}}{}",
+            quote(&b.prompt_id),
+            b.parity.exact_match,
+            b.text_sha_match,
+            matched_prefix,
+            b.parity.target_tokens.len(),
+            b.parity.draft_assisted_tokens.len(),
+            first_div,
+            comma,
+        );
+    }
+    let _ = writeln!(out, "  ],");
+    let _ = writeln!(
+        out,
+        "  \"report_digest\": {}",
+        quote(&report.report_digest.hex)
+    );
+    let _ = writeln!(out, "}}");
+    out
+}
+
+#[must_use]
+pub fn live_serve_summary_md(report: &Qwen4LiveServeReport) -> String {
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "# Qwen4-35B-A3B Live DGX Spark GB10 Serve Qualification\n"
+    );
+    let _ = writeln!(s, "- **Verdict:** `{}`", report.verdict.as_str());
+    let _ = writeln!(s, "- **Detail:** {}", report.reason);
+    let _ = writeln!(
+        s,
+        "- **Model:** `{}` @ `{}`",
+        report.model_repo, report.model_revision
+    );
+    let _ = writeln!(
+        s,
+        "- **Runtime:** `{}` (vLLM `{}`, driver `{}`, device `{}`)",
+        report.image_tag, report.vllm_version, report.driver_version, report.device_name
+    );
+    let _ = writeln!(
+        s,
+        "- **Config:** `kv_cache_dtype={}`, `language_model_only={}`, `mtp_enabled={}` (`k={}`), `lora_supported={}` (`{}`)",
+        report.kv_cache_dtype.as_str(),
+        report.language_model_only,
+        report.mtp_enabled,
+        report.mtp_num_speculative_tokens,
+        report.lora_supported,
+        report.lora_detail
+    );
+    let _ = writeln!(
+        s,
+        "- **Memory & Boot:** boot `{:.1}s` (cap `{}s`), RAM idle `{:.2}` -> resident `{:.2}` GiB (delta `{:.2}` / custody `{:.1}` GiB), post-shutdown `{:.2}` GiB (leak `{:.2}` GiB)",
+        report.boot_seconds,
+        report.engine_ready_timeout_s,
+        report.idle_ram_gib,
+        report.resident_ram_gib,
+        report.resident_delta_gib,
+        report.custody_memory_max_gib,
+        report.post_shutdown_ram_gib,
+        report.post_shutdown_leak_gib
+    );
+    let _ = writeln!(
+        s,
+        "- **B1 vs B4 Greedy Parity:** `{}/{}` exact (`divergence={:.3}`), length-stopped rate `{:.3}`\n",
+        report.exact_parity_prompts,
+        report.total_parity_prompts,
+        report.token_divergence_rate,
+        report.length_stopped_rate
+    );
+    let _ = writeln!(s, "## Reasoning Effort Sweep\n");
+    let _ = writeln!(
+        s,
+        "| Effort | Succeeded | Mean Out Tok | Mean Think Tok | Mean Answer Tok | Throughput (tok/s) | Length-Stopped |"
+    );
+    let _ = writeln!(s, "| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for sw in &report.effort_sweeps {
+        let _ = writeln!(
+            s,
+            "| `{}` | {}/{} | {:.1} | {:.1} | {:.1} | {:.1} | {} |",
+            sw.effort.as_str(),
+            sw.prompts_succeeded,
+            sw.prompts_evaluated,
+            sw.mean_output_tokens,
+            sw.mean_reasoning_tokens,
+            sw.mean_answer_tokens,
+            sw.throughput_tok_s,
+            sw.length_stopped_count
         );
     }
     s
