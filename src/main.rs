@@ -166,7 +166,7 @@ Nemotron-3.5-Lightning Hybrid Mamba-2 SSM & Dual-Spark RSI commands:
 
 December 2026 External Model & Weight-Space Qualification commands:
   qwen4-moe-qualify       Qwen4-35B-A3B (40L GDN+QSA+20B PLE) & Amazon-FMR/Ergo (1.1T) DGX Spark GB10 memory, tokenizer & vLLM readiness contract
-  theta-weight-space      Weight Space Labs Theta (200M/1B/3B) padded-window VAE & LoRA-delta reconstruction verifier (supports --verify-probe --input FILE.json)
+  theta-weight-space      Weight Space Labs Theta (200M/1B/3B) padded-window VAE, LoRA-delta & lineage verifier (supports --verify-probe / --verify-lineage with --input FILE.json)
 
 Default-off RSI-Lab upstream commands (require `--enable-experiment`):
   modular-check-routing   Prompt-locked E=3 modular routing, 0.0 birth drift & pure check-gated RWKV-7->Qwen3-8B escalation (Waves Y6-v2/Y6-v3/Y7)
@@ -293,6 +293,7 @@ enum Command {
     Qwen4MoeQualify(PathBuf),
     ThetaWeightSpace(PathBuf),
     ThetaVerifyProbe { input: PathBuf, out: PathBuf },
+    ThetaVerifyLineage { input: PathBuf, out: PathBuf },
     ModularCheckRouting(PathBuf),
     LatentSoftCodec(PathBuf),
 }
@@ -332,25 +333,26 @@ fn parse(args: &[String]) -> Result<Command, String> {
         }
         [command, mode_flag, f1, p1, f2, p2]
             if command == "theta-weight-space"
-                && mode_flag == "--verify-probe"
+                && (mode_flag == "--verify-probe" || mode_flag == "--verify-lineage")
                 && !p1.is_empty()
                 && !p1.starts_with('-')
                 && !p2.is_empty()
                 && !p2.starts_with('-') =>
         {
-            match (f1.as_str(), f2.as_str()) {
-                ("--input", "--out") => Ok(Command::ThetaVerifyProbe {
-                    input: PathBuf::from(p1),
-                    out: PathBuf::from(p2),
-                }),
-                ("--out", "--input") => Ok(Command::ThetaVerifyProbe {
-                    input: PathBuf::from(p2),
-                    out: PathBuf::from(p1),
-                }),
-                _ => Err(
-                    "expected `theta-weight-space --verify-probe --input FILE --out NEW_DIR`"
-                        .into(),
-                ),
+            let (input, out) = match (f1.as_str(), f2.as_str()) {
+                ("--input", "--out") => (PathBuf::from(p1), PathBuf::from(p2)),
+                ("--out", "--input") => (PathBuf::from(p2), PathBuf::from(p1)),
+                _ => {
+                    return Err(
+                        "expected `theta-weight-space --verify-probe|--verify-lineage --input FILE --out NEW_DIR`"
+                            .into(),
+                    )
+                }
+            };
+            if mode_flag == "--verify-probe" {
+                Ok(Command::ThetaVerifyProbe { input, out })
+            } else {
+                Ok(Command::ThetaVerifyLineage { input, out })
             }
         }
         [command, flag1, path, flag2]
@@ -1593,7 +1595,8 @@ fn run(command: Command) -> Result<String, String> {
         Command::NemotronSsmAuditBatchJitter { .. }
         | Command::NemotronSsmBenchHotReload { .. }
         | Command::NemotronSsmValidateState { .. }
-        | Command::ThetaVerifyProbe { .. } => Err(
+        | Command::ThetaVerifyProbe { .. }
+        | Command::ThetaVerifyLineage { .. } => Err(
             "internal dispatch error: live verification modes must route via run_with_status"
                 .into(),
         ),
@@ -1766,6 +1769,20 @@ fn run_with_status(command: Command) -> Result<RunOutcome, String> {
                 Ok(RunOutcome::GateRejected(summary))
             }
         }
+        Command::ThetaVerifyLineage { input, out } => {
+            let raw = read_input_json(&input)?;
+            let parsed = theta_weight_space::parse_theta_lineage_json(&raw)?;
+            let report = theta_weight_space::evaluate_theta_lineage_screen(&parsed);
+            let inputs = theta_weight_space::lineage_inputs_json(report.backbone, &raw);
+            let results = theta_weight_space::lineage_report_to_json(&report);
+            let summary = theta_weight_space::lineage_report_to_summary_md(&report);
+            publish(&out, &inputs, &results, &summary)?;
+            if report.verdict.is_pass() {
+                Ok(RunOutcome::Accepted(summary))
+            } else {
+                Ok(RunOutcome::GateRejected(summary))
+            }
+        }
         other => run(other).map(RunOutcome::Accepted),
     }
 }
@@ -1912,15 +1929,17 @@ mod tests {
         ] {
             assert!(parse(&[cmd.into(), "--out".into(), "out-dir".into()]).is_ok());
         }
-        assert!(parse(&[
-            "theta-weight-space".into(),
-            "--verify-probe".into(),
-            "--input".into(),
-            "probe.json".into(),
-            "--out".into(),
-            "out-dir".into(),
-        ])
-        .is_ok());
+        for mode in ["--verify-probe", "--verify-lineage"] {
+            assert!(parse(&[
+                "theta-weight-space".into(),
+                mode.into(),
+                "--input".into(),
+                "probe.json".into(),
+                "--out".into(),
+                "out-dir".into(),
+            ])
+            .is_ok());
+        }
         for mode in [
             "--audit-batch-jitter",
             "--bench-hot-reload",

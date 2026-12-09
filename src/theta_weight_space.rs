@@ -21,6 +21,7 @@ use crate::json_parse::{get_bool, get_f64, get_opt_str, get_str, get_u64, get_us
 use crate::provenance::{DigestRef, ExecutionClass, HardwareGate, OutcomeStatus};
 
 pub const MODULE_SCHEMA: &str = "inference-lab.theta-weight-space.v1";
+pub const LINEAGE_SCHEMA: &str = "inference-lab.theta-lineage-screen.v1";
 pub const THETA_REPO: &str = "weightspacelabs/theta";
 pub const THETA_LICENSE: &str = "MIT";
 pub const THETA_WINDOW_SIZE: usize = 2048;
@@ -28,7 +29,10 @@ pub const THETA_SIGNAL_DIM: usize = 512;
 pub const DEFAULT_CUSTODY_MAX_VRAM_MB: f64 = 49_152.0; // 48 GiB
 pub const DEFAULT_MIN_COSINE_FLOOR: f64 = 0.85;
 pub const DEFAULT_MAX_REFINEMENT_REGRESSION_TOL: f64 = 1e-4;
+pub const DEFAULT_DELTA_FUNC_PRESERVATION_FLOOR: f64 = 0.99;
 pub const MAX_PROBE_TARGETS: usize = 64;
+pub const MAX_LINEAGE_CHECKPOINTS: usize = 64;
+pub const MAX_LINEAGE_PAIRS: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThetaBackbone {
@@ -747,6 +751,501 @@ pub fn report_to_summary_md(
         );
     }
     s
+}
+
+// ============================================================================
+// Delta-Space Composition & Latent Lineage / Placebo Screening
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineageRole {
+    RealSibling,
+    PlaceboShuffled,
+}
+
+impl LineageRole {
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s {
+            "real_sibling" => Ok(Self::RealSibling),
+            "placebo_shuffled" => Ok(Self::PlaceboShuffled),
+            other => Err(format!("unsupported lineage role `{other}`")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RealSibling => "real_sibling",
+            Self::PlaceboShuffled => "placebo_shuffled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineagePairKind {
+    SiblingVsSibling,
+    SiblingVsPlacebo,
+    PlaceboVsPlacebo,
+}
+
+impl LineagePairKind {
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s {
+            "sibling_vs_sibling" => Ok(Self::SiblingVsSibling),
+            "sibling_vs_placebo" => Ok(Self::SiblingVsPlacebo),
+            "placebo_vs_placebo" => Ok(Self::PlaceboVsPlacebo),
+            other => Err(format!("unsupported lineage pair kind `{other}`")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SiblingVsSibling => "sibling_vs_sibling",
+            Self::SiblingVsPlacebo => "sibling_vs_placebo",
+            Self::PlaceboVsPlacebo => "placebo_vs_placebo",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeltaCompositionRecord {
+    pub base_sha256: String,
+    pub child_sha256: String,
+    pub true_edit_rel_l2: f64,
+    pub full_weight_vae_rel_l2: f64,
+    pub delta_composed_rel_l2: f64,
+    pub delta_composed_func_cos: f64,
+    pub delta_only_refined_cos: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineageCheckpointEntry {
+    pub checkpoint_id: String,
+    pub role: LineageRole,
+    pub weight_sha256: String,
+    pub latent_norm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineagePairEntry {
+    pub left_id: String,
+    pub right_id: String,
+    pub pair_kind: LineagePairKind,
+    pub latent_cosine: f64,
+    pub latent_rel_l2: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThetaLineagePayload {
+    pub schema: String,
+    pub backbone: ThetaBackbone,
+    pub device_name: String,
+    pub min_separation_margin: f64,
+    pub delta_composition: DeltaCompositionRecord,
+    pub checkpoints: Vec<LineageCheckpointEntry>,
+    pub pairs: Vec<LineagePairEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineageScreenVerdict {
+    PassGenuineLineageAndDelta,
+    FailPlaceboCollision,
+    FailDeltaComposition,
+    FailInvalidPayload,
+}
+
+impl LineageScreenVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PassGenuineLineageAndDelta => "pass_genuine_lineage_and_delta",
+            Self::FailPlaceboCollision => "fail_placebo_collision",
+            Self::FailDeltaComposition => "fail_delta_composition",
+            Self::FailInvalidPayload => "fail_invalid_payload",
+        }
+    }
+
+    pub const fn is_pass(self) -> bool {
+        matches!(self, Self::PassGenuineLineageAndDelta)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ThetaLineageReport {
+    pub execution_class: ExecutionClass,
+    pub backbone: ThetaBackbone,
+    pub device_name: String,
+    pub sibling_count: usize,
+    pub placebo_count: usize,
+    pub sibling_pair_count: usize,
+    pub placebo_pair_count: usize,
+    pub min_sibling_cos: f64,
+    pub mean_sibling_cos: f64,
+    pub max_placebo_cos: f64,
+    pub mean_placebo_cos: f64,
+    pub separation_margin: f64,
+    pub min_separation_margin: f64,
+    pub delta_error_reduction_x: f64,
+    pub delta_composition_ok: bool,
+    pub verdict: LineageScreenVerdict,
+    pub detail: String,
+    pub report_digest: DigestRef,
+}
+
+#[must_use]
+pub fn evaluate_theta_lineage_screen(payload: &ThetaLineagePayload) -> ThetaLineageReport {
+    let invalid = |msg: String| {
+        let dig = DigestRef::sha256(format!("{}:{}:invalid", payload.schema, msg).as_bytes());
+        ThetaLineageReport {
+            execution_class: ExecutionClass::BoundedContractHarness,
+            backbone: payload.backbone,
+            device_name: payload.device_name.clone(),
+            sibling_count: 0,
+            placebo_count: 0,
+            sibling_pair_count: 0,
+            placebo_pair_count: 0,
+            min_sibling_cos: 0.0,
+            mean_sibling_cos: 0.0,
+            max_placebo_cos: 0.0,
+            mean_placebo_cos: 0.0,
+            separation_margin: 0.0,
+            min_separation_margin: payload.min_separation_margin,
+            delta_error_reduction_x: 0.0,
+            delta_composition_ok: false,
+            verdict: LineageScreenVerdict::FailInvalidPayload,
+            detail: msg,
+            report_digest: dig,
+        }
+    };
+
+    if !payload.min_separation_margin.is_finite() || payload.min_separation_margin <= 0.0 {
+        return invalid("min_separation_margin must be finite and > 0".into());
+    }
+    if payload.checkpoints.len() < 3 || payload.checkpoints.len() > MAX_LINEAGE_CHECKPOINTS {
+        return invalid(format!(
+            "checkpoints length {} outside 3..={MAX_LINEAGE_CHECKPOINTS}",
+            payload.checkpoints.len()
+        ));
+    }
+    if payload.pairs.is_empty() || payload.pairs.len() > MAX_LINEAGE_PAIRS {
+        return invalid(format!(
+            "pairs length {} outside 1..={MAX_LINEAGE_PAIRS}",
+            payload.pairs.len()
+        ));
+    }
+
+    let dc = &payload.delta_composition;
+    if !is_valid_sha256(&dc.base_sha256)
+        || !is_valid_sha256(&dc.child_sha256)
+        || dc.base_sha256 == dc.child_sha256
+    {
+        return invalid(
+            "delta_composition requires distinct valid 64-hex base/child SHA-256".into(),
+        );
+    }
+    let dc_floats = [
+        dc.true_edit_rel_l2,
+        dc.full_weight_vae_rel_l2,
+        dc.delta_composed_rel_l2,
+        dc.delta_composed_func_cos,
+        dc.delta_only_refined_cos,
+    ];
+    if dc_floats.iter().any(|v| !v.is_finite())
+        || dc.true_edit_rel_l2 <= 0.0
+        || dc.full_weight_vae_rel_l2 <= 0.0
+        || dc.delta_composed_rel_l2 <= 0.0
+    {
+        return invalid("non-finite or non-positive delta_composition metric".into());
+    }
+
+    let mut sibling_count = 0usize;
+    let mut placebo_count = 0usize;
+    for ckpt in &payload.checkpoints {
+        if !is_valid_sha256(&ckpt.weight_sha256)
+            || !ckpt.latent_norm.is_finite()
+            || ckpt.latent_norm <= 0.0
+        {
+            return invalid(format!(
+                "invalid digest or non-positive latent_norm on checkpoint `{}`",
+                ckpt.checkpoint_id
+            ));
+        }
+        match ckpt.role {
+            LineageRole::RealSibling => sibling_count += 1,
+            LineageRole::PlaceboShuffled => placebo_count += 1,
+        }
+    }
+    if sibling_count < 2 || placebo_count < 1 {
+        return invalid(
+            "lineage screen requires >= 2 real_sibling and >= 1 placebo_shuffled".into(),
+        );
+    }
+
+    let mut sib_sum = 0.0_f64;
+    let mut sib_min = f64::INFINITY;
+    let mut sib_pairs = 0usize;
+    let mut pl_sum = 0.0_f64;
+    let mut pl_max = f64::NEG_INFINITY;
+    let mut pl_pairs = 0usize;
+
+    for pair in &payload.pairs {
+        if !pair.latent_cosine.is_finite()
+            || !pair.latent_rel_l2.is_finite()
+            || pair.latent_rel_l2 < 0.0
+        {
+            return invalid(format!(
+                "non-finite or negative pair metric for `{}` vs `{}`",
+                pair.left_id, pair.right_id
+            ));
+        }
+        match pair.pair_kind {
+            LineagePairKind::SiblingVsSibling => {
+                sib_pairs += 1;
+                sib_sum += pair.latent_cosine;
+                if pair.latent_cosine < sib_min {
+                    sib_min = pair.latent_cosine;
+                }
+            }
+            LineagePairKind::SiblingVsPlacebo => {
+                pl_pairs += 1;
+                pl_sum += pair.latent_cosine;
+                if pair.latent_cosine > pl_max {
+                    pl_max = pair.latent_cosine;
+                }
+            }
+            LineagePairKind::PlaceboVsPlacebo => {}
+        }
+    }
+    if sib_pairs == 0 || pl_pairs == 0 {
+        return invalid("missing sibling_vs_sibling or sibling_vs_placebo pairs".into());
+    }
+
+    let mean_sibling_cos = sib_sum / (sib_pairs as f64);
+    let mean_placebo_cos = pl_sum / (pl_pairs as f64);
+    let separation_margin = sib_min - pl_max;
+    let delta_error_reduction_x = dc.full_weight_vae_rel_l2 / dc.delta_composed_rel_l2;
+    let delta_composition_ok = dc.delta_composed_rel_l2 < dc.full_weight_vae_rel_l2
+        && dc.delta_composed_rel_l2 < dc.true_edit_rel_l2
+        && dc.delta_composed_func_cos >= DEFAULT_DELTA_FUNC_PRESERVATION_FLOOR
+        && dc.delta_only_refined_cos > 0.5;
+
+    let (verdict, detail) = if separation_margin < payload.min_separation_margin {
+        (
+            LineageScreenVerdict::FailPlaceboCollision,
+            format!(
+                "separation margin {:.4} < min {:.4} (min_sib={:.4}, max_placebo={:.4})",
+                separation_margin, payload.min_separation_margin, sib_min, pl_max
+            ),
+        )
+    } else if !delta_composition_ok {
+        (
+            LineageScreenVerdict::FailDeltaComposition,
+            format!(
+                "delta composition failed (composed_l2={:.5}, true_edit_l2={:.5}, full_vae_l2={:.5}, func_cos={:.5})",
+                dc.delta_composed_rel_l2,
+                dc.true_edit_rel_l2,
+                dc.full_weight_vae_rel_l2,
+                dc.delta_composed_func_cos
+            ),
+        )
+    } else {
+        (
+            LineageScreenVerdict::PassGenuineLineageAndDelta,
+            format!(
+                "margin={:.4} (sib_min={:.4} vs placebo_max={:.4}); delta_composed_l2={:.5} ({:.1}x lower than full-weight VAE {:.5}), func_cos={:.6}",
+                separation_margin,
+                sib_min,
+                pl_max,
+                dc.delta_composed_rel_l2,
+                delta_error_reduction_x,
+                dc.full_weight_vae_rel_l2,
+                dc.delta_composed_func_cos
+            ),
+        )
+    };
+
+    let dig_src = format!(
+        "{}:{}:{}:{}:{}:{}",
+        payload.schema,
+        payload.backbone.as_str(),
+        sib_pairs,
+        pl_pairs,
+        verdict.as_str(),
+        finite_f64(separation_margin)
+    );
+    ThetaLineageReport {
+        execution_class: ExecutionClass::BoundedContractHarness,
+        backbone: payload.backbone,
+        device_name: payload.device_name.clone(),
+        sibling_count,
+        placebo_count,
+        sibling_pair_count: sib_pairs,
+        placebo_pair_count: pl_pairs,
+        min_sibling_cos: sib_min,
+        mean_sibling_cos,
+        max_placebo_cos: pl_max,
+        mean_placebo_cos,
+        separation_margin,
+        min_separation_margin: payload.min_separation_margin,
+        delta_error_reduction_x,
+        delta_composition_ok,
+        verdict,
+        detail,
+        report_digest: DigestRef::sha256(dig_src.as_bytes()),
+    }
+}
+
+pub fn parse_theta_lineage_json(raw: &str) -> Result<ThetaLineagePayload, String> {
+    let root_val = parse_json(raw)?;
+    let root = root_val.as_object()?;
+    let schema = get_opt_str(root, "schema")?
+        .map(str::to_string)
+        .unwrap_or_else(|| LINEAGE_SCHEMA.to_string());
+    let backbone = ThetaBackbone::parse_str(get_str(root, "backbone")?)?;
+    let device_name = get_str(root, "device_name")?.to_string();
+    let min_separation_margin = get_f64(root, "min_separation_margin")?;
+
+    let dc_obj = root
+        .get("delta_composition")
+        .ok_or_else(|| "missing `delta_composition` object".to_string())?
+        .as_object()?;
+    let delta_composition = DeltaCompositionRecord {
+        base_sha256: get_str(dc_obj, "base_sha256")?.to_string(),
+        child_sha256: get_str(dc_obj, "child_sha256")?.to_string(),
+        true_edit_rel_l2: get_f64(dc_obj, "true_edit_rel_l2")?,
+        full_weight_vae_rel_l2: get_f64(dc_obj, "full_weight_vae_rel_l2")?,
+        delta_composed_rel_l2: get_f64(dc_obj, "delta_composed_rel_l2")?,
+        delta_composed_func_cos: get_f64(dc_obj, "delta_composed_func_cos")?,
+        delta_only_refined_cos: get_f64(dc_obj, "delta_only_refined_cos")?,
+    };
+
+    let ckpt_arr = root
+        .get("checkpoints")
+        .ok_or_else(|| "missing `checkpoints` array".to_string())?
+        .as_array()?;
+    let mut checkpoints = Vec::with_capacity(ckpt_arr.len());
+    for item_val in ckpt_arr {
+        let item = item_val.as_object()?;
+        checkpoints.push(LineageCheckpointEntry {
+            checkpoint_id: get_str(item, "checkpoint_id")?.to_string(),
+            role: LineageRole::parse_str(get_str(item, "role")?)?,
+            weight_sha256: get_str(item, "weight_sha256")?.to_string(),
+            latent_norm: get_f64(item, "latent_norm")?,
+        });
+    }
+
+    let pair_arr = root
+        .get("pairs")
+        .ok_or_else(|| "missing `pairs` array".to_string())?
+        .as_array()?;
+    let mut pairs = Vec::with_capacity(pair_arr.len());
+    for item_val in pair_arr {
+        let item = item_val.as_object()?;
+        pairs.push(LineagePairEntry {
+            left_id: get_str(item, "left_id")?.to_string(),
+            right_id: get_str(item, "right_id")?.to_string(),
+            pair_kind: LineagePairKind::parse_str(get_str(item, "pair_kind")?)?,
+            latent_cosine: get_f64(item, "latent_cosine")?,
+            latent_rel_l2: get_f64(item, "latent_rel_l2")?,
+        });
+    }
+
+    Ok(ThetaLineagePayload {
+        schema,
+        backbone,
+        device_name,
+        min_separation_margin,
+        delta_composition,
+        checkpoints,
+        pairs,
+    })
+}
+
+#[must_use]
+pub fn lineage_inputs_json(backbone: ThetaBackbone, raw: &str) -> String {
+    format!(
+        "{{\n  \"schema\": {},\n  \"backbone\": {},\n  \"input_sha256\": {},\n  \"input_bytes\": {}\n}}\n",
+        quote(LINEAGE_SCHEMA),
+        quote(backbone.as_str()),
+        quote(&sha256_hex(raw.as_bytes())),
+        raw.len()
+    )
+}
+
+#[must_use]
+pub fn lineage_report_to_json(report: &ThetaLineageReport) -> String {
+    format!(
+        concat!(
+            "{{\n",
+            "  \"schema\": {},\n",
+            "  \"execution_class\": {},\n",
+            "  \"backbone\": {},\n",
+            "  \"device_name\": {},\n",
+            "  \"sibling_count\": {},\n",
+            "  \"placebo_count\": {},\n",
+            "  \"sibling_pair_count\": {},\n",
+            "  \"placebo_pair_count\": {},\n",
+            "  \"min_sibling_cos\": {},\n",
+            "  \"mean_sibling_cos\": {},\n",
+            "  \"max_placebo_cos\": {},\n",
+            "  \"mean_placebo_cos\": {},\n",
+            "  \"separation_margin\": {},\n",
+            "  \"min_separation_margin\": {},\n",
+            "  \"delta_error_reduction_x\": {},\n",
+            "  \"delta_composition_ok\": {},\n",
+            "  \"verdict\": {},\n",
+            "  \"detail\": {},\n",
+            "  \"report_digest\": {}\n",
+            "}}\n"
+        ),
+        quote(LINEAGE_SCHEMA),
+        quote(report.execution_class.as_str()),
+        quote(report.backbone.as_str()),
+        quote(&report.device_name),
+        report.sibling_count,
+        report.placebo_count,
+        report.sibling_pair_count,
+        report.placebo_pair_count,
+        finite_f64(report.min_sibling_cos),
+        finite_f64(report.mean_sibling_cos),
+        finite_f64(report.max_placebo_cos),
+        finite_f64(report.mean_placebo_cos),
+        finite_f64(report.separation_margin),
+        finite_f64(report.min_separation_margin),
+        finite_f64(report.delta_error_reduction_x),
+        report.delta_composition_ok,
+        quote(report.verdict.as_str()),
+        quote(&report.detail),
+        quote(&report.report_digest.hex),
+    )
+}
+
+#[must_use]
+pub fn lineage_report_to_summary_md(report: &ThetaLineageReport) -> String {
+    format!(
+        concat!(
+            "# Theta Latent Lineage & Delta-Space Composition Screen\n\n",
+            "- **Backbone:** `{}`\n",
+            "- **Device:** `{}`\n",
+            "- **Verdict:** `{}`\n",
+            "- **Checkpoints:** `{}` real siblings, `{}` shuffled placebos (`{}` sibling pairs, `{}` placebo pairs)\n",
+            "- **Latent separation:** `min_sibling_cos = {:.4}` vs `max_placebo_cos = {:.4}` -> **margin `{:+.4}`** (floor `{:.2}`)\n",
+            "- **Delta-space composition vs full-weight VAE:** `{:.1}x` error reduction (`delta_composition_ok = {}`)\n",
+            "- **Detail:** {}\n"
+        ),
+        report.backbone.as_str(),
+        report.device_name,
+        report.verdict.as_str(),
+        report.sibling_count,
+        report.placebo_count,
+        report.sibling_pair_count,
+        report.placebo_pair_count,
+        report.min_sibling_cos,
+        report.max_placebo_cos,
+        report.separation_margin,
+        report.min_separation_margin,
+        report.delta_error_reduction_x,
+        report.delta_composition_ok,
+        report.detail,
+    )
 }
 
 #[cfg(test)]
