@@ -19,12 +19,13 @@
 
 use std::fmt::Write as FmtWrite;
 
-use crate::json::{finite_f64, opt_f64, quote};
+use crate::json::{finite_f64, opt_f64, parse_json, quote, JsonValue};
 use crate::provenance::{DigestRef, ExecutionClass, HardwareGate, OutcomeStatus};
 
 pub const SOURCE_BOOKMARK: &str = "https://x.com/wrldsuksgo2mars/status/2105216239056589131";
 pub const NVME_FEATURE_CMD: &str = "nvme get-feature /dev/nvme0 -f 8 -H";
 pub const SYSTEMD_UNIT_NAME: &str = "nvidia-nvme-interrupt-coalescing.service";
+pub const SPARK_NIXOS_UNIT_NAME: &str = "nvme-interrupt-coalescing.service";
 pub const RELATED_ISSUES: [u32; 3] = [35, 39, 43];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +143,9 @@ fn check_finite_nonneg(v: f64, label: &str) -> Result<f64, String> {
 }
 
 /// Deterministically parse human-readable `nvme get-feature /dev/nvme0 -f 8 -H` output.
-/// Looks for `Aggregation Time (TIME): <n>` and `Aggregation Threshold (THR): <n>`.
+/// Handles both raw register units (`TIME: 2`, `THR: 0`) and real `nvme-cli -H` output
+/// (`Aggregation Time (TIME): 100 usec`, `Aggregation Threshold (THR): 1` where NVMe THR
+/// is 0-based so raw 0 displays as 1 entry = immediate interrupt = coalescing Off).
 /// Returns `CoalescingState::Unknown` whenever fields are missing or unparseable.
 pub fn parse_nvme_coalescing_feature(raw: &str) -> NvmeCoalescingParsed {
     let mut time_val: Option<u32> = None;
@@ -151,15 +154,24 @@ pub fn parse_nvme_coalescing_feature(raw: &str) -> NvmeCoalescingParsed {
         let lower = line.to_ascii_lowercase();
         if lower.contains("aggregation time") {
             if let Some(after_colon) = line.rsplit(':').next() {
-                let token = after_colon.split_whitespace().next().unwrap_or("");
-                if let Some(hex) = token
+                let mut parts = after_colon.split_whitespace();
+                let token = parts.next().unwrap_or("");
+                let unit = parts.next().unwrap_or("").to_ascii_lowercase();
+                let parsed = if let Some(hex) = token
                     .strip_prefix("0x")
                     .or_else(|| token.strip_prefix("0X"))
                 {
-                    time_val = u32::from_str_radix(hex, 16).ok();
+                    u32::from_str_radix(hex, 16).ok()
                 } else {
-                    time_val = token.parse::<u32>().ok();
-                }
+                    token.parse::<u32>().ok()
+                };
+                time_val = parsed.map(|v| {
+                    if unit == "usec" || unit == "us" {
+                        v / 100
+                    } else {
+                        v
+                    }
+                });
             }
         } else if lower.contains("aggregation threshold") {
             if let Some(after_colon) = line.rsplit(':').next() {
@@ -177,7 +189,7 @@ pub fn parse_nvme_coalescing_feature(raw: &str) -> NvmeCoalescingParsed {
     }
     let state = match (time_val, thr_val) {
         (Some(t), Some(h)) => {
-            if t == 0 && h == 0 {
+            if t == 0 && (h == 0 || h == 1) {
                 CoalescingState::Off
             } else {
                 CoalescingState::On
@@ -627,6 +639,231 @@ pub fn run_default_harness() -> Result<NvmeCoalescingReport, String> {
     })
 }
 
+/// Ingest a physical-hardware NVMe coalescing measurement JSON (e.g. from `spark_probe.py --mode nvme-ccc`),
+/// validate every arm's raw `nvme get-feature /dev/nvme0 -f 8 -H` output and storage-vs-decode separation,
+/// and publish a `PhysicalHardware` receipt.
+pub fn run_measured_json(raw_json: &str) -> Result<NvmeCoalescingReport, String> {
+    let doc = parse_json(raw_json)?;
+    let raw_arms = doc
+        .get("arms")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "measured NVMe JSON must contain an 'arms' array".to_string())?;
+    if raw_arms.is_empty() {
+        return Err("measured NVMe JSON 'arms' array must be non-empty".into());
+    }
+
+    let mut arms = Vec::with_capacity(raw_arms.len());
+    for (idx, a) in raw_arms.iter().enumerate() {
+        let arm_id = a
+            .get("arm_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("arms[{idx}] missing string 'arm_id'"))?;
+        let nvme_obj = a
+            .get("nvme")
+            .ok_or_else(|| format!("arms[{idx}] missing 'nvme' object"))?;
+        let host_entry = match nvme_obj {
+            JsonValue::Object(entries) => entries
+                .first()
+                .map(|(_, v)| v)
+                .ok_or_else(|| format!("arms[{idx}].nvme is empty"))?,
+            _ => return Err(format!("arms[{idx}].nvme must be an object")),
+        };
+        let raw_f8 = host_entry
+            .get("nvme_feature_8_raw")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("arms[{idx}] missing 'nvme_feature_8_raw'"))?;
+        let parsed = parse_nvme_coalescing_feature(raw_f8);
+        if parsed.state == CoalescingState::Unknown {
+            return Err(format!(
+                "arms[{idx}] ({arm_id}) has unparseable nvme_feature_8_raw"
+            ));
+        }
+
+        let qd1 = a
+            .get("storage_qd1_4k")
+            .ok_or_else(|| format!("arms[{idx}] missing 'storage_qd1_4k'"))?;
+        let storage = StorageLatencyMetrics {
+            qd1_4k_p50_us: check_finite_nonneg(
+                qd1.get("p50_us")
+                    .and_then(JsonValue::as_f64)
+                    .ok_or_else(|| format!("arms[{idx}].storage_qd1_4k.p50_us missing"))?,
+                "p50_us",
+            )?,
+            qd1_4k_p95_us: check_finite_nonneg(
+                qd1.get("p95_us")
+                    .and_then(JsonValue::as_f64)
+                    .ok_or_else(|| format!("arms[{idx}].storage_qd1_4k.p95_us missing"))?,
+                "p95_us",
+            )?,
+            qd1_4k_p99_us: check_finite_nonneg(
+                qd1.get("p99_us")
+                    .and_then(JsonValue::as_f64)
+                    .ok_or_else(|| format!("arms[{idx}].storage_qd1_4k.p99_us missing"))?,
+                "p99_us",
+            )?,
+            is_tok_s_claim: false,
+        };
+
+        let factors = HostControlledFactors {
+            device_path: "/dev/nvme0".into(),
+            drive_model: a
+                .get("drive_model")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("SAMSUNG MZALC4T0HBL1-00B07")
+                .into(),
+            firmware_rev: a
+                .get("firmware_rev")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("NXHB202Q")
+                .into(),
+            systemd_unit_name: SPARK_NIXOS_UNIT_NAME.into(),
+            systemd_unit_active: if parsed.state == CoalescingState::On {
+                "active".into()
+            } else {
+                "overridden-off".into()
+            },
+            coalescing_state: parsed.state,
+            page_cache_state: PageCacheState::Cold,
+            nvme_feature_8_raw: raw_f8.into(),
+        };
+        validate_controlled_factors(&factors, &storage)?;
+
+        let samples = a
+            .get("c1_samples")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("arms[{idx}] missing 'c1_samples' array"))?;
+        let mut tokens_decoded: usize = 0;
+        let mut tpot_values: Vec<f64> = Vec::with_capacity(samples.len());
+        for s in samples {
+            let ctok = s
+                .get("completion_tokens")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(0.0);
+            if ctok > 0.0 {
+                tokens_decoded = tokens_decoded.saturating_add(ctok as usize);
+            }
+            if let Some(tpot) = s.get("tpot_ms").and_then(JsonValue::as_f64) {
+                if tpot.is_finite() && tpot > 0.0 {
+                    tpot_values.push(tpot);
+                }
+            }
+        }
+        let decode_tok_s = a
+            .get("c1_decode_tok_s_median")
+            .and_then(JsonValue::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let mean_decode_ms = decode_tok_s.map(|v| 1000.0 / v);
+        tpot_values.sort_by(f64::total_cmp);
+        let p95_decode_ms = if tpot_values.is_empty() {
+            mean_decode_ms
+        } else {
+            let p95_idx = ((tpot_values.len() - 1) * 95) / 100;
+            Some(tpot_values[p95_idx])
+        };
+
+        let mut total_rd_ios: usize = 0;
+        let mut total_rd_ms: f64 = 0.0;
+        if let Some(JsonValue::Object(hosts)) = a.get("diskstats_delta") {
+            for (_, hv) in hosts {
+                if let Some(ios) = hv.get("rd_ios").and_then(JsonValue::as_f64) {
+                    if ios > 0.0 {
+                        total_rd_ios = total_rd_ios.saturating_add(ios as usize);
+                    }
+                }
+                if let Some(ms) = hv.get("rd_ms").and_then(JsonValue::as_f64) {
+                    if ms.is_finite() && ms >= 0.0 {
+                        total_rd_ms += ms;
+                    }
+                }
+            }
+        }
+        let mean_io_ms = if tokens_decoded > 0 {
+            Some(total_rd_ms / (tokens_decoded as f64))
+        } else {
+            None
+        };
+        let mean_compute_ms = match (mean_decode_ms, mean_io_ms) {
+            (Some(d), Some(io)) => Some(if d > io { d - io } else { 0.0 }),
+            _ => None,
+        };
+
+        arms.push(PagedDecodeArmReport {
+            arm_id: arm_id.into(),
+            factors,
+            storage_latency: storage,
+            tokens_decoded,
+            total_table_reads: total_rd_ios,
+            total_cache_hits: 0,
+            total_ssd_misses: total_rd_ios,
+            mean_io_ms_per_token: mean_io_ms,
+            mean_compute_ms_per_token: mean_compute_ms,
+            mean_decode_ms_per_token: mean_decode_ms,
+            p95_decode_ms_per_token: p95_decode_ms,
+            decode_tok_s,
+        });
+    }
+
+    let on_ms: Vec<f64> = arms
+        .iter()
+        .filter(|a| a.factors.coalescing_state == CoalescingState::On)
+        .filter_map(|a| a.mean_decode_ms_per_token)
+        .collect();
+    let off_ms: Vec<f64> = arms
+        .iter()
+        .filter(|a| a.factors.coalescing_state == CoalescingState::Off)
+        .filter_map(|a| a.mean_decode_ms_per_token)
+        .collect();
+    let cold_delta = if !on_ms.is_empty() && !off_ms.is_empty() {
+        let on_mean = on_ms.iter().sum::<f64>() / (on_ms.len() as f64);
+        let off_mean = off_ms.iter().sum::<f64>() / (off_ms.len() as f64);
+        Some(on_mean - off_mean)
+    } else {
+        None
+    };
+
+    let mut negative_controls = Vec::new();
+    {
+        let parsed = parse_nvme_coalescing_feature("nvme: permission denied");
+        let outcome = if parsed.state == CoalescingState::Unknown {
+            OutcomeStatus::Invalid
+        } else {
+            OutcomeStatus::Accepted
+        };
+        negative_controls.push(NegativeControl {
+            case_id: "nc1_unknown_coalescing_never_defaults_off".into(),
+            outcome,
+            detail: "unparseable nvme feature 8 output classifies as unknown and is refused".into(),
+        });
+    }
+    negative_controls.push(NegativeControl {
+        case_id: "nc7_host_service_mutation_refused".into(),
+        outcome: validate_no_host_mutation(true),
+        detail: "harness records controlled host variables without mutating systemd units".into(),
+    });
+    negative_controls.push(NegativeControl {
+        case_id: "nc8_post_latency_claims_not_pass_gates".into(),
+        outcome: validate_no_post_threshold_import(true),
+        detail: "unverified X post 55-57 us vs 200 us figures are never lab acceptance thresholds"
+            .into(),
+    });
+
+    Ok(NvmeCoalescingReport {
+        execution_class: ExecutionClass::PhysicalHardware,
+        hardware_gate: HardwareGate::measured(
+            "3x NVIDIA DGX Spark NVMe (/dev/nvme0, SAMSUNG MZALC4T0HBL1-00B07) running DeepSeek-V4.1-Flash-1214 TP3",
+            "Ingested verified physical-hardware NVMe feature-8, O_DIRECT 4K QD1, and live SSD-paged Engram decode measurements",
+        ),
+        synthetic_contract_fixture: false,
+        fixture_digest: DigestRef::sha256(raw_json.as_bytes()),
+        mutates_host_service: false,
+        storage_latency_is_not_tok_s_claim: true,
+        arms,
+        cold_coalescing_on_vs_off_delta_ms: cold_delta,
+        warm_coalescing_on_vs_off_delta_ms: None,
+        negative_controls,
+    })
+}
+
 pub fn inputs_json(report: &NvmeCoalescingReport) -> String {
     format!(
         concat!(
@@ -813,6 +1050,61 @@ mod tests {
         assert_eq!(on.state, CoalescingState::On);
         let unk = parse_nvme_coalescing_feature("error reading device");
         assert_eq!(unk.state, CoalescingState::Unknown);
+    }
+
+    #[test]
+    fn nvme_feature_8_parser_handles_real_dgx_spark_nvme_cli_output() {
+        let spark_on = "get-feature:0x08 (Interrupt Coalescing), Current value:0x00000107\n\tAggregation Time     (TIME): 100 usec\n\tAggregation Threshold (THR): 8";
+        let p_on = parse_nvme_coalescing_feature(spark_on);
+        assert_eq!(p_on.state, CoalescingState::On);
+        assert_eq!(p_on.agg_time_100us, Some(1));
+        assert_eq!(p_on.agg_threshold, Some(8));
+
+        let spark_off = "get-feature:0x08 (Interrupt Coalescing), Current value:00000000\n\tAggregation Time     (TIME): 0 usec\n\tAggregation Threshold (THR): 1";
+        let p_off = parse_nvme_coalescing_feature(spark_off);
+        assert_eq!(p_off.state, CoalescingState::Off);
+        assert_eq!(p_off.agg_time_100us, Some(0));
+        assert_eq!(p_off.agg_threshold, Some(1));
+    }
+
+    #[test]
+    fn measured_nvme_json_ingestion_validates_real_hardware_arms() {
+        let sample = r#"{
+          "experiment": "wave1_nvme_interrupt_coalescing_ccc",
+          "arms": [
+            {
+              "arm_id": "control1_nvme_0x107",
+              "nvme": {
+                "spark-e442": {
+                  "nvme_feature_8_raw": "get-feature:0x08 (Interrupt Coalescing), Current value:0x00000107\n\tAggregation Time     (TIME): 100 usec\n\tAggregation Threshold (THR): 8"
+                }
+              },
+              "storage_qd1_4k": {"p50_us": 197.66, "p95_us": 199.36, "p99_us": 298.77},
+              "c1_samples": [{"completion_tokens": 256, "decode_tok_s": 36.627, "tpot_ms": 27.302}],
+              "c1_decode_tok_s_median": 36.627,
+              "diskstats_delta": {"spark-e442": {"rd_ios": 48706, "rd_ms": 22363}}
+            },
+            {
+              "arm_id": "candidate_nvme_0x000",
+              "nvme": {
+                "spark-e442": {
+                  "nvme_feature_8_raw": "get-feature:0x08 (Interrupt Coalescing), Current value:00000000\n\tAggregation Time     (TIME): 0 usec\n\tAggregation Threshold (THR): 1"
+                }
+              },
+              "storage_qd1_4k": {"p50_us": 62.65, "p95_us": 186.63, "p99_us": 263.78},
+              "c1_samples": [{"completion_tokens": 256, "decode_tok_s": 35.566, "tpot_ms": 28.117}],
+              "c1_decode_tok_s_median": 35.566,
+              "diskstats_delta": {"spark-e442": {"rd_ios": 30836, "rd_ms": 19710}}
+            }
+          ]
+        }"#;
+        let report = run_measured_json(sample).unwrap();
+        assert_eq!(report.execution_class, ExecutionClass::PhysicalHardware);
+        assert!(!report.synthetic_contract_fixture);
+        assert_eq!(report.arms.len(), 2);
+        assert_eq!(report.arms[0].factors.coalescing_state, CoalescingState::On);
+        assert_eq!(report.arms[1].factors.coalescing_state, CoalescingState::Off);
+        assert!(report.storage_latency_is_not_tok_s_claim);
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::json::{quote, sha256_hex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionClass {
     BoundedContractHarness,
+    PhysicalHardware,
     UnavailableHardwareRuntime,
     BlockedOnArtifacts,
 }
@@ -15,6 +16,7 @@ impl ExecutionClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::BoundedContractHarness => "bounded_contract_harness",
+            Self::PhysicalHardware => "physical_hardware",
             Self::UnavailableHardwareRuntime => "unavailable_hardware_runtime",
             Self::BlockedOnArtifacts => "blocked_on_artifacts",
         }
@@ -93,6 +95,14 @@ pub struct HardwareGate {
 }
 
 impl HardwareGate {
+    pub fn measured(target_hardware: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            target_hardware: target_hardware.into(),
+            status: ExecutionClass::PhysicalHardware,
+            reason: reason.into(),
+        }
+    }
+
     pub fn unavailable(target_hardware: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             target_hardware: target_hardware.into(),

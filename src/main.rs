@@ -237,11 +237,11 @@ enum Command {
     BioLlmProtocol(PathBuf),
     Batch5Suite(PathBuf),
     AdvSpecReasoning(PathBuf),
-    NvmeCoalescing(PathBuf),
+    NvmeCoalescing(PathBuf, Option<PathBuf>),
     HarnessLoraCompare(PathBuf),
     LatentFeedback(PathBuf),
     SimpleHcMhc(PathBuf),
-    ServingHillClimb(PathBuf),
+    ServingHillClimb(PathBuf, Option<PathBuf>),
     TufazipOnlineCodec(PathBuf),
     ClairicExtraction(PathBuf),
     InklingMiniServe(PathBuf),
@@ -457,11 +457,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "biollm-protocol" => Ok(Command::BioLlmProtocol(out)),
                 "batch5-suite" => Ok(Command::Batch5Suite(out)),
                 "adv-spec-reasoning" => Ok(Command::AdvSpecReasoning(out)),
-                "nvme-coalescing" => Ok(Command::NvmeCoalescing(out)),
+                "nvme-coalescing" => Ok(Command::NvmeCoalescing(out, None)),
                 "harness-lora-compare" => Ok(Command::HarnessLoraCompare(out)),
                 "latent-feedback" => Ok(Command::LatentFeedback(out)),
                 "simplehc-mhc" => Ok(Command::SimpleHcMhc(out)),
-                "serving-hill-climb" => Ok(Command::ServingHillClimb(out)),
+                "serving-hill-climb" => Ok(Command::ServingHillClimb(out, None)),
                 "tufazip-online-codec" => Ok(Command::TufazipOnlineCodec(out)),
                 "clairic-extraction" => Ok(Command::ClairicExtraction(out)),
                 "inkling-mini-serve" => Ok(Command::InklingMiniServe(out)),
@@ -515,7 +515,31 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 other => Err(format!("unknown command `{other}`")),
             }
         }
-        _ => Err("expected `<command> --out NEW_DIRECTORY` or `--help`".into()),
+        [command, f1, p1, f2, p2]
+            if !p1.is_empty()
+                && !p1.starts_with('-')
+                && !p2.is_empty()
+                && !p2.starts_with('-') =>
+        {
+            let (input, out) = match (f1.as_str(), f2.as_str()) {
+                ("--input", "--out") => (PathBuf::from(p1), PathBuf::from(p2)),
+                ("--out", "--input") => (PathBuf::from(p2), PathBuf::from(p1)),
+                _ => {
+                    return Err(
+                        "expected `<command> --input FILE --out NEW_DIRECTORY` or `--out NEW_DIRECTORY`"
+                            .into(),
+                    );
+                }
+            };
+            match command.as_str() {
+                "nvme-coalescing" => Ok(Command::NvmeCoalescing(out, Some(input))),
+                "serving-hill-climb" => Ok(Command::ServingHillClimb(out, Some(input))),
+                other => Err(format!(
+                    "`--input` is supported for `nvme-coalescing` and `serving-hill-climb`, not `{other}`"
+                )),
+            }
+        }
+        _ => Err("expected `<command> [--input FILE] --out NEW_DIRECTORY` or `--help`".into()),
     }
 }
 
@@ -1024,8 +1048,15 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
-        Command::NvmeCoalescing(path) => {
-            let report = nvme_coalescing::run_default_harness()?;
+        Command::NvmeCoalescing(path, input) => {
+            let report = match input {
+                Some(in_path) => {
+                    let raw = fs::read_to_string(&in_path)
+                        .map_err(|e| format!("failed to read {}: {e}", in_path.display()))?;
+                    nvme_coalescing::run_measured_json(&raw)?
+                }
+                None => nvme_coalescing::run_default_harness()?,
+            };
             let inputs = nvme_coalescing::inputs_json(&report);
             let results = nvme_coalescing::results_json(&report);
             let summary = nvme_coalescing::summary_markdown(&report);
@@ -1056,8 +1087,15 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
-        Command::ServingHillClimb(path) => {
-            let report = serving_hill_climb::run_default_harness()?;
+        Command::ServingHillClimb(path, input) => {
+            let report = match input {
+                Some(in_path) => {
+                    let raw = fs::read_to_string(&in_path)
+                        .map_err(|e| format!("failed to read {}: {e}", in_path.display()))?;
+                    serving_hill_climb::run_measured_json(&raw)?
+                }
+                None => serving_hill_climb::run_default_harness()?,
+            };
             let inputs = serving_hill_climb::inputs_json(&report);
             let results = serving_hill_climb::results_json(&report);
             let summary = serving_hill_climb::summary_markdown(&report);

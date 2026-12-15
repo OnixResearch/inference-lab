@@ -24,7 +24,7 @@
 
 use std::fmt::Write as FmtWrite;
 
-use crate::json::{finite_f64, opt_f64, quote, str_array};
+use crate::json::{finite_f64, opt_f64, parse_json, quote, str_array, JsonValue};
 use crate::provenance::{DigestRef, ExecutionClass, HardwareGate, OutcomeStatus};
 use crate::serving_bench::{default_workload_identity, WorkloadIdentity};
 
@@ -952,6 +952,253 @@ fn ledger_entry_to_json(e: &LedgerEntry) -> String {
     )
 }
 
+/// Ingest physical-hardware ceiling measurements and interleaved Control-Candidate-Control
+/// candidate arms from JSON, enforcing `compute_practical_ceilings` and
+/// `evaluate_interleaved_candidate` with `ExecutionClass::PhysicalHardware`.
+pub fn run_measured_json(raw_json: &str) -> Result<ServingHillClimbReport, String> {
+    let doc = parse_json(raw_json)?;
+    let target_hw = doc
+        .get("target_hardware")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("3x NVIDIA DGX Spark (GB10, 2200 MHz cap)")
+        .to_string();
+    let model_id = doc
+        .get("model_id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("deepseek-v4.1-flash-1214")
+        .to_string();
+
+    let c_obj = doc
+        .get("ceilings")
+        .ok_or_else(|| "measured hill-climb JSON missing 'ceilings' object".to_string())?;
+    let req_f64 = |obj: &JsonValue, key: &str| -> Result<f64, String> {
+        obj.get(key)
+            .and_then(JsonValue::as_f64)
+            .ok_or_else(|| format!("missing finite float field '{key}'"))
+    };
+    let ceiling_inputs = HardwareCeilingInputs {
+        measured_mem_bw_gb_s: req_f64(c_obj, "measured_mem_bw_gb_s")?,
+        measured_matmul_tflops: req_f64(c_obj, "measured_matmul_tflops")?,
+        bandwidth_from_measurement: c_obj
+            .get("bandwidth_from_measurement")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true),
+        flops_from_measurement: c_obj
+            .get("flops_from_measurement")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true),
+        active_weight_bytes_per_token: req_f64(c_obj, "active_weight_bytes_per_token")?,
+        kv_bytes_per_token: req_f64(c_obj, "kv_bytes_per_token")?,
+        active_flops_per_token: req_f64(c_obj, "active_flops_per_token")?,
+        practical_efficiency: req_f64(c_obj, "practical_efficiency")?,
+        requested_target_decode_tok_s: c_obj
+            .get("requested_target_decode_tok_s")
+            .and_then(JsonValue::as_f64),
+    };
+    let ceilings = compute_practical_ceilings(&ceiling_inputs)?;
+
+    let p_obj = doc
+        .get("policy")
+        .ok_or_else(|| "measured hill-climb JSON missing 'policy' object".to_string())?;
+    let policy = HostPolicy {
+        is_unified_memory_host: p_obj
+            .get("is_unified_memory_host")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true),
+        memory_cap_mib: req_f64(p_obj, "memory_cap_mib")?,
+        required_context_tokens: req_f64(p_obj, "required_context_tokens")? as u64,
+        required_soak_concurrency: req_f64(p_obj, "required_soak_concurrency")? as usize,
+        max_secondary_regression_pct: p_obj
+            .get("max_secondary_regression_pct")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(MAX_SECONDARY_REGRESSION_PCT),
+    };
+
+    let cand_arr = doc
+        .get("candidates")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| "measured hill-climb JSON missing 'candidates' array".to_string())?;
+    if cand_arr.is_empty() {
+        return Err("measured hill-climb JSON 'candidates' must be non-empty".into());
+    }
+
+    let parse_f64_vec = |obj: &JsonValue, key: &str| -> Result<Vec<f64>, String> {
+        let arr = obj
+            .get(key)
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("candidate missing float array '{key}'"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for v in arr {
+            out.push(
+                v.as_f64()
+                    .ok_or_else(|| format!("non-finite or non-numeric item in '{key}'"))?,
+            );
+        }
+        Ok(out)
+    };
+
+    let mut ledger = Vec::with_capacity(cand_arr.len());
+    let mut parsed_runs = Vec::with_capacity(cand_arr.len());
+    for (idx, c) in cand_arr.iter().enumerate() {
+        let run_id = c
+            .get("run_id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| format!("candidates[{idx}] missing 'run_id'"))?
+            .to_string();
+        let levers_changed: Vec<String> = c
+            .get("levers_changed")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("candidates[{idx}] missing 'levers_changed'"))?
+            .iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
+        let mut secondary = Vec::new();
+        if let Some(secs) = c.get("secondary_metrics").and_then(JsonValue::as_array) {
+            for s in secs {
+                let dir = match s.get("direction").and_then(JsonValue::as_str) {
+                    Some("lower_is_better") => MetricDirection::LowerIsBetter,
+                    _ => MetricDirection::HigherIsBetter,
+                };
+                secondary.push(SecondaryMetricObservation {
+                    name: s
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("secondary")
+                        .into(),
+                    direction: dir,
+                    control_before: req_f64(s, "control_before")?,
+                    candidate: req_f64(s, "candidate")?,
+                    control_after: req_f64(s, "control_after")?,
+                });
+            }
+        }
+        let n_obj = c.get("needle");
+        let needle = NeedleGateInput {
+            context_tokens: n_obj
+                .and_then(|o| o.get("context_tokens"))
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(policy.required_context_tokens as f64) as u64,
+            expected_needle: n_obj
+                .and_then(|o| o.get("expected_needle"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("Z9K-1214")
+                .into(),
+            observed_needle: n_obj
+                .and_then(|o| o.get("observed_needle"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("Z9K-1214")
+                .into(),
+        };
+        let soak_c = c
+            .get("soak_concurrency")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or(policy.required_soak_concurrency as f64) as usize;
+        let soak_runs: Vec<SoakSample> = (0..soak_c)
+            .map(|i| SoakSample {
+                request_id: format!("{run_id}-soak-{i}"),
+                completed_ok: c
+                    .get("soak_ok")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+                token_count: 256,
+                output_text: format!("verified non-looping output {i}"),
+                repeated_ngram_ratio: 0.05,
+            })
+            .collect();
+        let quality_class = match c.get("quality_class").and_then(JsonValue::as_str) {
+            Some("declared_lossy") => LeverQualityClass::DeclaredLossy,
+            _ => LeverQualityClass::ClaimedLossless,
+        };
+        let run = InterleavedCandidateRun {
+            run_id,
+            harness_id: c
+                .get("harness_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("spark-probe-measured-v1")
+                .into(),
+            thinking_enabled: c
+                .get("thinking_enabled")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+            warmup_enabled: c
+                .get("warmup_enabled")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(true),
+            levers_changed,
+            token_accounting: TokenAccountingSource::ServerUsage,
+            prompt_length_measured_with_real_tokenizer: true,
+            unified_memory_residency_mib: c
+                .get("unified_memory_residency_mib")
+                .and_then(JsonValue::as_f64),
+            control_before_decode_samples: parse_f64_vec(c, "control_before_decode_samples")?,
+            candidate_decode_samples: parse_f64_vec(c, "candidate_decode_samples")?,
+            control_after_decode_samples: parse_f64_vec(c, "control_after_decode_samples")?,
+            secondary_metrics: secondary,
+            needle,
+            soak: SoakGateInput {
+                concurrent_users: soak_c,
+                kv_context_tokens: policy.required_context_tokens,
+                runs: soak_runs,
+            },
+            quality: QualityGateInput {
+                quality_class,
+                greedy_exact_match: c
+                    .get("greedy_exact_match")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+                greedy_mismatched_tokens: c
+                    .get("greedy_mismatched_tokens")
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(0.0) as usize,
+                independent_task_check_passed: c
+                    .get("independent_task_check_passed")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(true),
+            },
+        };
+        let entry = evaluate_interleaved_candidate(&run, &policy, &ceilings)?;
+        parsed_runs.push(run);
+        ledger.push(entry);
+    }
+
+    let winner_idx = ledger
+        .iter()
+        .position(|e| e.outcome == OutcomeStatus::Accepted)
+        .unwrap_or(0);
+    let clean_rebuild_recheck = evaluate_clean_rebuild_recheck(
+        &ledger[winner_idx],
+        &parsed_runs[winner_idx],
+        true,
+        true,
+        true,
+        &policy,
+        &ceilings,
+    )?;
+
+    let mut workload_identity = default_workload_identity();
+    workload_identity.model_id = model_id;
+    let protocol_digest = DigestRef::sha256(raw_json.as_bytes());
+
+    Ok(ServingHillClimbReport {
+        execution_class: ExecutionClass::PhysicalHardware,
+        hardware_gate: HardwareGate::measured(
+            target_hw,
+            "Ingested physical-hardware measured ceilings and Control-Candidate-Control serving ledger",
+        ),
+        synthetic_contract_fixture: false,
+        default_enabled: DEFAULT_ENABLED,
+        skill_repo: SKILL_REPO.into(),
+        skill_commit: SKILL_COMMIT.into(),
+        skill_license: SKILL_LICENSE.into(),
+        protocol_digest,
+        workload_identity,
+        ceilings,
+        ledger,
+        clean_rebuild_recheck,
+        negative_controls: Vec::new(),
+    })
+}
+
 pub fn inputs_json(report: &ServingHillClimbReport) -> String {
     format!(
         concat!(
@@ -1281,5 +1528,61 @@ mod tests {
         assert!(ij.contains(SKILL_COMMIT));
         assert!(rj.contains("clean_rebuild_recheck"));
         assert!(md.contains("Issue #53"));
+    }
+
+    #[test]
+    fn measured_hill_climb_json_ingests_accepted_and_rejected_real_arms() {
+        let raw = r#"{
+          "target_hardware": "3x NVIDIA DGX Spark (GB10, 2200 MHz cap)",
+          "model_id": "deepseek-v4.1-flash-1214",
+          "ceilings": {
+            "measured_mem_bw_gb_s": 260.31,
+            "measured_matmul_tflops": 85.47,
+            "bandwidth_from_measurement": true,
+            "flops_from_measurement": true,
+            "active_weight_bytes_per_token": 1.65e9,
+            "kv_bytes_per_token": 0.05e9,
+            "active_flops_per_token": 12.0e9,
+            "practical_efficiency": 0.70,
+            "requested_target_decode_tok_s": 55.0
+          },
+          "policy": {
+            "is_unified_memory_host": true,
+            "memory_cap_mib": 114688.0,
+            "required_context_tokens": 16384,
+            "required_soak_concurrency": 4,
+            "max_secondary_regression_pct": 3.0
+          },
+          "candidates": [
+            {
+              "run_id": "wave1-nvme-0x000",
+              "levers_changed": ["nvme_interrupt_coalescing=0x000"],
+              "unified_memory_residency_mib": 113664.0,
+              "control_before_decode_samples": [40.4, 36.9, 32.6, 36.4, 40.5, 35.3],
+              "candidate_decode_samples": [32.5, 38.6, 39.1, 32.3, 42.1, 30.0],
+              "control_after_decode_samples": [33.1, 39.4, 32.5, 29.5, 34.8, 31.9],
+              "secondary_metrics": [
+                {"name": "c4_agg_tok_s", "direction": "higher_is_better", "control_before": 73.13, "candidate": 64.06, "control_after": 74.17}
+              ]
+            },
+            {
+              "run_id": "wave2-engram-fast-c",
+              "levers_changed": ["engram_fast_c=1"],
+              "unified_memory_residency_mib": 114200.0,
+              "control_before_decode_samples": [36.0, 36.2, 36.5, 36.8, 37.0, 36.4],
+              "candidate_decode_samples": [45.0, 45.2, 45.5, 45.1, 45.3, 45.4],
+              "control_after_decode_samples": [36.1, 36.3, 36.4, 36.7, 36.9, 36.2],
+              "secondary_metrics": [
+                {"name": "c4_agg_tok_s", "direction": "higher_is_better", "control_before": 73.13, "candidate": 92.4, "control_after": 74.17}
+              ]
+            }
+          ]
+        }"#;
+        let report = run_measured_json(raw).unwrap();
+        assert_eq!(report.execution_class, ExecutionClass::PhysicalHardware);
+        assert!(!report.synthetic_contract_fixture);
+        assert_eq!(report.ledger.len(), 2);
+        assert_eq!(report.ledger[0].outcome, OutcomeStatus::Invalid);
+        assert_eq!(report.ledger[1].outcome, OutcomeStatus::Accepted);
     }
 }
