@@ -22,6 +22,7 @@ use std::fmt::Write as FmtWrite;
 
 use crate::deepseek_ref::det_weight;
 use crate::json::{finite_f64, opt_f64, quote, sha256_hex};
+use crate::json_parse::{get_bool, get_f64, get_required, get_str, parse_json};
 use crate::provenance::{ExecutionClass, HardwareGate, OutcomeStatus};
 
 pub const RLX_X_POST: &str = "https://x.com/danpacary/status/2123128463737676016";
@@ -419,6 +420,35 @@ pub struct NegativeControlResult {
 }
 
 #[derive(Debug, Clone)]
+pub struct RoceSweepEntry {
+    pub label: String,
+    pub correctness_ok: bool,
+    pub m4_med_us: f64,
+    pub m5_med_us: f64,
+    pub m16_med_us: f64,
+    pub m20_med_us: f64,
+    pub m4096_med_us: f64,
+    pub m5_step_ms: f64,
+    pub m20_step_ms: f64,
+    pub m4096_chunk_ms: f64,
+    pub outcome: OutcomeStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoceSweepSummary {
+    pub cluster_label: String,
+    pub world_size: usize,
+    pub allreduces_per_step: usize,
+    pub baseline_label: String,
+    pub max_prefill_regression_pct: f64,
+    pub selected_winner: Option<String>,
+    pub m5_saved_ms: f64,
+    pub m20_saved_ms: f64,
+    pub prefill_delta_pct: f64,
+    pub entries: Vec<RoceSweepEntry>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SparkRdmaTpReport {
     pub execution_class: ExecutionClass,
     pub hardware_gate: HardwareGate,
@@ -429,6 +459,7 @@ pub struct SparkRdmaTpReport {
     pub q4_tp2_max_abs_err: f64,
     pub topology_matrix: Vec<TopologyContextRow>,
     pub negative_controls: Vec<NegativeControlResult>,
+    pub roce_sweep: Option<RoceSweepSummary>,
 }
 
 fn max_seq_err(a: &[[f64; D_MODEL]], b: &[[f64; D_MODEL]]) -> Result<f64, String> {
@@ -629,7 +660,146 @@ pub fn run_default_harness() -> Result<SparkRdmaTpReport, String> {
         q4_tp2_max_abs_err,
         topology_matrix: matrix,
         negative_controls: nc,
+        roce_sweep: None,
     })
+}
+
+/// Ingest physical multi-node DGX Spark RoCEv2 collective sweep measurements (`--input FILE`).
+/// Enforces `ok == true` collective correctness BEFORE ranking latency, rejects any config
+/// that regresses `M=4096` prefill beyond `max_prefill_regression_pct`, and emits a
+/// `PhysicalHardware` receipt while retaining all contract parity and negative controls.
+pub fn run_measured_json(raw: &str) -> Result<SparkRdmaTpReport, String> {
+    let mut report = run_default_harness()?;
+    let root = parse_json(raw)?;
+    let obj = root.as_object()?;
+
+    let cluster_label = get_str(obj, "cluster_label")?.to_string();
+    let world_size = get_required(obj, "world_size")?.as_usize()?;
+    if world_size < 2 {
+        return Err(format!("world_size must be >= 2, got {world_size}"));
+    }
+    let allreduces_per_step = get_required(obj, "allreduces_per_step")?.as_usize()?;
+    if allreduces_per_step == 0 {
+        return Err("allreduces_per_step must be > 0".into());
+    }
+    let baseline_label = get_str(obj, "baseline_label")?.to_string();
+    let max_prefill_regression_pct = get_f64(obj, "max_prefill_regression_pct")?;
+    if max_prefill_regression_pct < 0.0 {
+        return Err("max_prefill_regression_pct must be >= 0".into());
+    }
+
+    let configs = get_required(obj, "configs")?.as_array()?;
+    if configs.is_empty() {
+        return Err("configs array must be non-empty".into());
+    }
+
+    let mut entries = Vec::with_capacity(configs.len());
+    let mut baseline_idx: Option<usize> = None;
+
+    for item in configs {
+        let co = item.as_object()?;
+        let label = get_str(co, "label")?.to_string();
+        let ok = get_bool(co, "ok")?;
+        let sizes = get_required(co, "sizes")?.as_object()?;
+        let read_us = |k: &str| -> Result<f64, String> {
+            let so = get_required(sizes, k)?.as_object()?;
+            let v = get_f64(so, "med_us")?;
+            if v <= 0.0 {
+                return Err(format!("config `{label}` size `{k}` med_us must be > 0"));
+            }
+            Ok(v)
+        };
+        let m4 = read_us("4")?;
+        let m5 = read_us("5")?;
+        let m16 = read_us("16")?;
+        let m20 = read_us("20")?;
+        let m4096 = read_us("4096")?;
+        let scale = (allreduces_per_step as f64) / 1000.0;
+        if label == baseline_label {
+            baseline_idx = Some(entries.len());
+        }
+        entries.push(RoceSweepEntry {
+            label,
+            correctness_ok: ok,
+            m4_med_us: m4,
+            m5_med_us: m5,
+            m16_med_us: m16,
+            m20_med_us: m20,
+            m4096_med_us: m4096,
+            m5_step_ms: m5 * scale,
+            m20_step_ms: m20 * scale,
+            m4096_chunk_ms: m4096 * scale,
+            outcome: if ok {
+                OutcomeStatus::Accepted
+            } else {
+                OutcomeStatus::Invalid
+            },
+        });
+    }
+
+    let base_i = baseline_idx
+        .ok_or_else(|| format!("baseline_label `{baseline_label}` not found in configs"))?;
+    let base = entries[base_i].clone();
+    if !base.correctness_ok {
+        return Err(format!("baseline `{baseline_label}` failed correctness check"));
+    }
+
+    let prefill_ceiling_us = base.m4096_med_us * (1.0 + max_prefill_regression_pct / 100.0);
+    let mut best_idx: Option<usize> = None;
+    let mut best_score = f64::INFINITY;
+    for (idx, e) in entries.iter().enumerate() {
+        if !e.correctness_ok {
+            continue;
+        }
+        if e.m4096_med_us > prefill_ceiling_us {
+            continue;
+        }
+        let score = e.m5_step_ms + e.m20_step_ms;
+        if score < best_score {
+            best_score = score;
+            best_idx = Some(idx);
+        }
+    }
+
+    let (selected_winner, m5_saved_ms, m20_saved_ms, prefill_delta_pct) = match best_idx {
+        Some(wi) => {
+            let w = &entries[wi];
+            (
+                Some(w.label.clone()),
+                base.m5_step_ms - w.m5_step_ms,
+                base.m20_step_ms - w.m20_step_ms,
+                ((w.m4096_med_us - base.m4096_med_us) / base.m4096_med_us) * 100.0,
+            )
+        }
+        None => (None, 0.0, 0.0, 0.0),
+    };
+
+    report.execution_class = ExecutionClass::PhysicalHardware;
+    report.synthetic_contract_fixture = false;
+    report.hardware_gate = HardwareGate::measured(
+        format!("{cluster_label} (world_size={world_size})"),
+        format!(
+            "Measured {} RoCEv2 NCCL AllReduce configs on physical {world_size}-node DGX Spark fabric; Pareto winner={:?} (M=5 saved {:.2}ms/step, M=20 saved {:.2}ms/step, M=4096 delta {:.2}%)",
+            entries.len(),
+            selected_winner,
+            m5_saved_ms,
+            m20_saved_ms,
+            prefill_delta_pct
+        ),
+    );
+    report.roce_sweep = Some(RoceSweepSummary {
+        cluster_label,
+        world_size,
+        allreduces_per_step,
+        baseline_label,
+        max_prefill_regression_pct,
+        selected_winner,
+        m5_saved_ms,
+        m20_saved_ms,
+        prefill_delta_pct,
+        entries,
+    });
+    Ok(report)
 }
 
 pub fn inputs_json(report: &SparkRdmaTpReport) -> String {
@@ -691,6 +861,49 @@ pub fn results_json(report: &SparkRdmaTpReport) -> String {
             )
         })
         .collect();
+    let roce_json = match &report.roce_sweep {
+        None => "null".to_string(),
+        Some(sw) => {
+            let entries_j: Vec<String> = sw
+                .entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{{\"label\":{},\"correctness_ok\":{},\"m4_med_us\":{},\"m5_med_us\":{},\"m16_med_us\":{},\"m20_med_us\":{},\"m4096_med_us\":{},\"m5_step_ms\":{},\"m20_step_ms\":{},\"m4096_chunk_ms\":{},\"outcome\":{}}}",
+                        quote(&e.label),
+                        e.correctness_ok,
+                        finite_f64(e.m4_med_us),
+                        finite_f64(e.m5_med_us),
+                        finite_f64(e.m16_med_us),
+                        finite_f64(e.m20_med_us),
+                        finite_f64(e.m4096_med_us),
+                        finite_f64(e.m5_step_ms),
+                        finite_f64(e.m20_step_ms),
+                        finite_f64(e.m4096_chunk_ms),
+                        quote(e.outcome.as_str()),
+                    )
+                })
+                .collect();
+            let winner_j = sw
+                .selected_winner
+                .as_deref()
+                .map(quote)
+                .unwrap_or_else(|| "null".into());
+            format!(
+                "{{\"cluster_label\":{},\"world_size\":{},\"allreduces_per_step\":{},\"baseline_label\":{},\"max_prefill_regression_pct\":{},\"selected_winner\":{},\"m5_saved_ms\":{},\"m20_saved_ms\":{},\"prefill_delta_pct\":{},\"entries\":[{}]}}",
+                quote(&sw.cluster_label),
+                sw.world_size,
+                sw.allreduces_per_step,
+                quote(&sw.baseline_label),
+                finite_f64(sw.max_prefill_regression_pct),
+                winner_j,
+                finite_f64(sw.m5_saved_ms),
+                finite_f64(sw.m20_saved_ms),
+                finite_f64(sw.prefill_delta_pct),
+                entries_j.join(","),
+            )
+        }
+    };
     format!(
         concat!(
             "{{\n",
@@ -704,6 +917,7 @@ pub fn results_json(report: &SparkRdmaTpReport) -> String {
             "  \"fp64_tp2_max_abs_err\": {},\n",
             "  \"q4_tp2_max_abs_err\": {},\n",
             "  \"topology_matrix\": [{}],\n",
+            "  \"roce_sweep\": {},\n",
             "  \"negative_controls\": [{}]\n",
             "}}\n"
         ),
@@ -715,6 +929,7 @@ pub fn results_json(report: &SparkRdmaTpReport) -> String {
         finite_f64(report.fp64_tp2_max_abs_err),
         finite_f64(report.q4_tp2_max_abs_err),
         mat_json.join(","),
+        roce_json,
         nc_json.join(","),
     )
 }
@@ -769,6 +984,37 @@ pub fn summary_markdown(report: &SparkRdmaTpReport) -> String {
         )
         .unwrap();
     }
+    if let Some(sw) = &report.roce_sweep {
+        writeln!(out).unwrap();
+        writeln!(
+            out,
+            "## Physical RoCEv2 Collective Sweep (`{}`, world_size={}, {} collectives/step)",
+            sw.cluster_label, sw.world_size, sw.allreduces_per_step
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "- Selected Pareto winner: `{:?}` (M=5 saved `{:.2} ms/step`, M=20 saved `{:.2} ms/step`, M=4096 prefill delta `{:+.2}%`)",
+            sw.selected_winner, sw.m5_saved_ms, sw.m20_saved_ms, sw.prefill_delta_pct
+        )
+        .unwrap();
+        for e in &sw.entries {
+            writeln!(
+                out,
+                "- `{}` (`ok={}`, `{}`): `M=5 {:.1}us ({:.2}ms)` | `M=16 {:.1}us` | `M=20 {:.1}us ({:.2}ms)` | `M=4096 {:.2}ms`",
+                e.label,
+                e.correctness_ok,
+                e.outcome.as_str(),
+                e.m5_med_us,
+                e.m5_step_ms,
+                e.m16_med_us,
+                e.m20_med_us,
+                e.m20_step_ms,
+                e.m4096_med_us / 1000.0
+            )
+            .unwrap();
+        }
+    }
     writeln!(out).unwrap();
     writeln!(
         out,
@@ -809,5 +1055,72 @@ mod tests {
         for c in &report.negative_controls {
             assert_ne!(c.outcome, OutcomeStatus::Accepted);
         }
+    }
+
+    #[test]
+    fn measured_roce_sweep_selects_pareto_winner_and_rejects_corrupt_fast_config() {
+        let raw = r#"{
+            "cluster_label": "3x-dgx-spark-200g-rocev2",
+            "world_size": 3,
+            "allreduces_per_step": 83,
+            "baseline_label": "default_wave3b",
+            "max_prefill_regression_pct": 1.0,
+            "configs": [
+                {
+                    "label": "default_wave3b",
+                    "ok": true,
+                    "sizes": {
+                        "4": {"med_us": 84.1},
+                        "5": {"med_us": 91.68},
+                        "16": {"med_us": 139.06},
+                        "20": {"med_us": 311.07},
+                        "4096": {"med_us": 4856.42}
+                    }
+                },
+                {
+                    "label": "corrupt_ultra_fast",
+                    "ok": false,
+                    "sizes": {
+                        "4": {"med_us": 10.0},
+                        "5": {"med_us": 10.0},
+                        "16": {"med_us": 10.0},
+                        "20": {"med_us": 10.0},
+                        "4096": {"med_us": 100.0}
+                    }
+                },
+                {
+                    "label": "proto_LL_slow_prefill",
+                    "ok": true,
+                    "sizes": {
+                        "4": {"med_us": 68.6},
+                        "5": {"med_us": 70.6},
+                        "16": {"med_us": 130.4},
+                        "20": {"med_us": 168.1},
+                        "4096": {"med_us": 49567.75}
+                    }
+                },
+                {
+                    "label": "nchan_2_QPS2",
+                    "ok": true,
+                    "sizes": {
+                        "4": {"med_us": 78.86},
+                        "5": {"med_us": 75.1},
+                        "16": {"med_us": 92.99},
+                        "20": {"med_us": 98.14},
+                        "4096": {"med_us": 4858.37}
+                    }
+                }
+            ]
+        }"#;
+        let report = run_measured_json(raw).unwrap();
+        assert_eq!(report.execution_class, ExecutionClass::PhysicalHardware);
+        assert!(!report.synthetic_contract_fixture);
+        let sw = report.roce_sweep.as_ref().unwrap();
+        assert_eq!(sw.selected_winner.as_deref(), Some("nchan_2_QPS2"));
+        assert!(sw.m5_saved_ms > 1.3);
+        assert!(sw.m20_saved_ms > 17.0);
+        assert!(sw.prefill_delta_pct.abs() < 0.1);
+        let corrupt = sw.entries.iter().find(|e| e.label == "corrupt_ultra_fast").unwrap();
+        assert_eq!(corrupt.outcome, OutcomeStatus::Invalid);
     }
 }

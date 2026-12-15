@@ -249,7 +249,7 @@ enum Command {
     DecodeMegakernels(PathBuf),
     Batch6Suite(PathBuf),
     DisaggKvTransfer(PathBuf),
-    SparkRdmaTp(PathBuf),
+    SparkRdmaTp(PathBuf, Option<PathBuf>),
     SparkKvCheckpoint(PathBuf),
     SparkCopyDrafter(PathBuf),
     HypertuneKvAdapters(PathBuf),
@@ -469,7 +469,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "decode-megakernels" => Ok(Command::DecodeMegakernels(out)),
                 "batch6-suite" => Ok(Command::Batch6Suite(out)),
                 "disagg-kv-transfer" => Ok(Command::DisaggKvTransfer(out)),
-                "spark-rdma-tp" => Ok(Command::SparkRdmaTp(out)),
+                "spark-rdma-tp" => Ok(Command::SparkRdmaTp(out, None)),
                 "spark-kv-checkpoint" => Ok(Command::SparkKvCheckpoint(out)),
                 "spark-copydrafter" => Ok(Command::SparkCopyDrafter(out)),
                 "hypertune-kv-adapters" => Ok(Command::HypertuneKvAdapters(out)),
@@ -534,8 +534,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
             match command.as_str() {
                 "nvme-coalescing" => Ok(Command::NvmeCoalescing(out, Some(input))),
                 "serving-hill-climb" => Ok(Command::ServingHillClimb(out, Some(input))),
+                "spark-rdma-tp" => Ok(Command::SparkRdmaTp(out, Some(input))),
                 other => Err(format!(
-                    "`--input` is supported for `nvme-coalescing` and `serving-hill-climb`, not `{other}`"
+                    "`--input` is supported for `nvme-coalescing`, `serving-hill-climb`, and `spark-rdma-tp`, not `{other}`"
                 )),
             }
         }
@@ -1155,8 +1156,15 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
-        Command::SparkRdmaTp(path) => {
-            let report = spark_rdma_tp::run_default_harness()?;
+        Command::SparkRdmaTp(path, input) => {
+            let report = match input {
+                Some(in_path) => {
+                    let raw = fs::read_to_string(&in_path)
+                        .map_err(|e| format!("failed to read {}: {e}", in_path.display()))?;
+                    spark_rdma_tp::run_measured_json(&raw)?
+                }
+                None => spark_rdma_tp::run_default_harness()?,
+            };
             let inputs = spark_rdma_tp::inputs_json(&report);
             let results = spark_rdma_tp::results_json(&report);
             let summary = spark_rdma_tp::summary_markdown(&report);
