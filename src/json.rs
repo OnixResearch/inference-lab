@@ -286,7 +286,7 @@ struct JsonParser<'a> {
     depth: usize,
 }
 
-impl<'a> JsonParser<'a> {
+impl JsonParser<'_> {
     const MAX_DEPTH: usize = 64;
 
     fn skip_ws(&mut self) {

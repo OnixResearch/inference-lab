@@ -35,6 +35,7 @@ pub mod drafting;
 pub mod exl3_longctx_quant;
 pub mod expert_placement;
 pub mod flash_topk;
+pub mod fod_re_infer;
 pub mod ggml_ops;
 pub mod graphical_sampling;
 pub mod harness_lora_compare;
