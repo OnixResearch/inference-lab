@@ -1077,7 +1077,8 @@ pub fn run_measured_json(raw_json: &str) -> Result<ServingHillClimbReport, Strin
             context_tokens: n_obj
                 .and_then(|o| o.get("context_tokens"))
                 .and_then(JsonValue::as_f64)
-                .unwrap_or(policy.required_context_tokens as f64) as u64,
+                .unwrap_or(policy.required_context_tokens as f64)
+                as u64,
             expected_needle: n_obj
                 .and_then(|o| o.get("expected_needle"))
                 .and_then(JsonValue::as_str)

@@ -303,7 +303,9 @@ impl JsonParser<'_> {
 
     fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_ws();
-        let b = self.peek().ok_or_else(|| "unexpected end of JSON".to_string())?;
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_string())?;
         match b {
             b'n' => self.parse_lit(b"null", JsonValue::Null),
             b't' => self.parse_lit(b"true", JsonValue::Bool(true)),
@@ -312,7 +314,10 @@ impl JsonParser<'_> {
             b'[' => self.parse_array(),
             b'{' => self.parse_object(),
             b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(format!("unexpected JSON byte 0x{b:02x} at offset {}", self.pos)),
+            _ => Err(format!(
+                "unexpected JSON byte 0x{b:02x} at offset {}",
+                self.pos
+            )),
         }
     }
 
@@ -361,8 +366,9 @@ impl JsonParser<'_> {
                             let cp = u32::from_str_radix(hex_str, 16)
                                 .map_err(|_| "invalid hex in \\u escape".to_string())?;
                             self.pos += 4;
-                            let ch = char::from_u32(cp)
-                                .ok_or_else(|| "invalid unicode scalar in \\u escape".to_string())?;
+                            let ch = char::from_u32(cp).ok_or_else(|| {
+                                "invalid unicode scalar in \\u escape".to_string()
+                            })?;
                             out.push(ch);
                         }
                         _ => return Err(format!("unknown JSON escape \\{}", esc as char)),
@@ -470,7 +476,12 @@ impl JsonParser<'_> {
                     self.depth -= 1;
                     return Ok(JsonValue::Object(entries));
                 }
-                _ => return Err(format!("expected ',' or '}}' in JSON object at {}", self.pos)),
+                _ => {
+                    return Err(format!(
+                        "expected ',' or '}}' in JSON object at {}",
+                        self.pos
+                    ))
+                }
             }
         }
     }

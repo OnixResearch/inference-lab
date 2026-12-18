@@ -702,7 +702,8 @@ where
         seed,
     };
 
-    let observed_tree_id = infer_adapter(&input).map_err(FodReInferError::InferenceAdapterFailed)?;
+    let observed_tree_id =
+        infer_adapter(&input).map_err(FodReInferError::InferenceAdapterFailed)?;
     require_hex64("observed_tree_id", &observed_tree_id)?;
 
     let final_expected_tree_id = match &request.expected_tree_id {
@@ -852,7 +853,10 @@ mod tests {
         .expect("parent-tree rebase re-infer should succeed");
 
         assert_ne!(outcome.new_envelope.drv_id, env_0.drv_id);
-        assert_ne!(outcome.new_envelope.expected_tree_id, env_0.expected_tree_id);
+        assert_ne!(
+            outcome.new_envelope.expected_tree_id,
+            env_0.expected_tree_id
+        );
         assert_eq!(outcome.new_envelope.parent_tree_id, parent_1);
         assert_eq!(
             outcome.new_envelope.model_weights_blake3,

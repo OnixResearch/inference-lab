@@ -516,10 +516,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
             }
         }
         [command, f1, p1, f2, p2]
-            if !p1.is_empty()
-                && !p1.starts_with('-')
-                && !p2.is_empty()
-                && !p2.starts_with('-') =>
+            if !p1.is_empty() && !p1.starts_with('-') && !p2.is_empty() && !p2.starts_with('-') =>
         {
             let (input, out) = match (f1.as_str(), f2.as_str()) {
                 ("--input", "--out") => (PathBuf::from(p1), PathBuf::from(p2)),

@@ -170,7 +170,7 @@ All CLI commands require a new `--out` directory whose parent already exists. Ea
 | Owner | Responsibility retained there |
 | --- | --- |
 | [Noble](https://github.com/OnixResearch/noble-lang) | Structured editor AST, deterministic CEGIS baseline (`cegis.mjs`), proofs, and kernel acceptance |
-| [Compiler Lab](https://github.com/brittonr/compiler-lab) | Native candidate checks, source-proof intake, compiler-input admission, and RTL/Verilog admission |
+| [Compiler Lab](https://github.com/OnixResearch/compiler-lab) | Native candidate checks, source-proof intake, compiler-input admission, and RTL/Verilog admission |
 | [RSI Lab](https://github.com/OnixResearch/rsi-lab) | Recurrent-state learning, retention, promotion, and exact-controller protocols |
 | [TT-Onix](https://github.com/OnixResearch/tt-onix) | Physical Tenstorrent worker execution, device telemetry, and Linux/macOS host gates |
 | [Systems Lab](https://github.com/OnixResearch/systems-lab) | Cross-system composition, observer-overhead comparison, and shared-serving queue experiments |
@@ -210,3 +210,7 @@ All CLI commands require a new `--out` directory whose parent already exists. Ea
 - [OpenSpec change record (`retention-eval` import)](openspec/changes/import-tt-onix-retention-eval/proposal.md)
 - [OpenSpec change record (`http-batch-group` import)](openspec/changes/import-tt-onix-http-batch-group/proposal.md)
 - [Contribution rules](AGENTS.md)
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option, except where component-specific third-party notices apply (see [`LICENSES/LGPL-2.1-only.txt`](LICENSES/LGPL-2.1-only.txt)).

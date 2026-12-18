@@ -741,7 +741,9 @@ pub fn run_measured_json(raw: &str) -> Result<SparkRdmaTpReport, String> {
         .ok_or_else(|| format!("baseline_label `{baseline_label}` not found in configs"))?;
     let base = entries[base_i].clone();
     if !base.correctness_ok {
-        return Err(format!("baseline `{baseline_label}` failed correctness check"));
+        return Err(format!(
+            "baseline `{baseline_label}` failed correctness check"
+        ));
     }
 
     let prefill_ceiling_us = base.m4096_med_us * (1.0 + max_prefill_regression_pct / 100.0);
@@ -1120,7 +1122,11 @@ mod tests {
         assert!(sw.m5_saved_ms > 1.3);
         assert!(sw.m20_saved_ms > 17.0);
         assert!(sw.prefill_delta_pct.abs() < 0.1);
-        let corrupt = sw.entries.iter().find(|e| e.label == "corrupt_ultra_fast").unwrap();
+        let corrupt = sw
+            .entries
+            .iter()
+            .find(|e| e.label == "corrupt_ultra_fast")
+            .unwrap();
         assert_eq!(corrupt.outcome, OutcomeStatus::Invalid);
     }
 }

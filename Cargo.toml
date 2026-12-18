@@ -5,6 +5,8 @@ edition = "2021"
 rust-version = "1.85"
 publish = false
 description = "Reproducible inference, backend, contract, and measurement experiments"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OnixResearch/inference-lab"
 
 [dependencies]
 

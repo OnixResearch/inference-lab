@@ -1103,7 +1103,10 @@ mod tests {
         assert!(!report.synthetic_contract_fixture);
         assert_eq!(report.arms.len(), 2);
         assert_eq!(report.arms[0].factors.coalescing_state, CoalescingState::On);
-        assert_eq!(report.arms[1].factors.coalescing_state, CoalescingState::Off);
+        assert_eq!(
+            report.arms[1].factors.coalescing_state,
+            CoalescingState::Off
+        );
         assert!(report.storage_latency_is_not_tok_s_claim);
     }
 
