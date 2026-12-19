@@ -179,15 +179,15 @@ fn build_layer_weights() -> [[[f64; LAYER_DIM]; LAYER_DIM]; NUM_LAYERS] {
     let scales = [1.45, 0.70, 0.45, 0.45, 0.75, 1.55];
     let mut layers = [[[0.0_f64; LAYER_DIM]; LAYER_DIM]; NUM_LAYERS];
     for (l, &sc) in scales.iter().enumerate() {
-        for r in 0..LAYER_DIM {
-            for c in 0..LAYER_DIM {
+        for (r, row) in layers[l].iter_mut().enumerate() {
+            for (c, cell) in row.iter_mut().enumerate() {
                 let base = det_weight(8600 + l * 37 + r * 5, c, sc);
                 let outlier = if (l == 0 || l == 5) && r == c {
                     sc * 1.4
                 } else {
                     0.0
                 };
-                layers[l][r][c] = base + outlier;
+                *cell = base + outlier;
             }
         }
     }
@@ -413,9 +413,9 @@ pub fn run_default_harness() -> Result<MitQdaQuantReport, String> {
     let mut true_layer_kl = Vec::with_capacity(NUM_LAYERS);
     for l in 0..NUM_LAYERS {
         let mut frob_sq = 0.0_f64;
-        for r in 0..LAYER_DIM {
-            for c in 0..LAYER_DIM {
-                frob_sq += ref_layers[l][r][c] * ref_layers[l][r][c];
+        for row in &ref_layers[l] {
+            for &val in row {
+                frob_sq += val * val;
             }
         }
         proxy_sens.push(frob_sq.sqrt());

@@ -228,10 +228,12 @@ fn validate_rotation(rank: usize, rot: &[Vec<f64>]) -> Result<(), String> {
             check_finite(x, "rot_elem")?;
         }
         for j in 0..rank {
-            let mut dot = 0.0_f64;
-            for k in 0..rank {
-                dot += rot[i][k] * rot[j][k];
-            }
+            let dot: f64 = rot[i]
+                .iter()
+                .zip(rot[j].iter())
+                .take(rank)
+                .map(|(&a, &b)| a * b)
+                .sum();
             let expected = if i == j { 1.0 } else { 0.0 };
             if (dot - expected).abs() > ORTHONORMAL_TOL {
                 return Err("alignment_rotation is not orthonormal".into());

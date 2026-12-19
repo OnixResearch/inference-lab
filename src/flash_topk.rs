@@ -719,7 +719,7 @@ fn evaluate_fixture(
 
 pub fn run_default_harness() -> Result<FlashTopKReport, String> {
     // 1. Hardware & model capability matrix.
-    let matrix_reqs = vec![
+    let matrix_reqs = [
         HardwareContractRequest {
             target_name: "h100_sm90_glm51_32h_fp8".into(),
             backend: "cuda".into(),

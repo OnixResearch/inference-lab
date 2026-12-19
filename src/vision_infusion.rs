@@ -631,11 +631,15 @@ pub fn run_default_harness() -> Result<VisionInfusionReport, String> {
     };
 
     let enc_free = MultimodalTinyModel::build(VisionArch::EncoderFree, false);
-    let txt_baseline =
-        forward_packed_batch(&enc_free, &[req_txt.clone()], 0, FaultInjection::default())?;
+    let txt_baseline = forward_packed_batch(
+        &enc_free,
+        std::slice::from_ref(&req_txt),
+        0,
+        FaultInjection::default(),
+    )?;
     let img_a_enc_free = forward_packed_batch(
         &enc_free,
-        &[req_img_a.clone()],
+        std::slice::from_ref(&req_img_a),
         0,
         FaultInjection::default(),
     )?;
@@ -656,9 +660,24 @@ pub fn run_default_harness() -> Result<VisionInfusionReport, String> {
             2,
             FaultInjection::default(),
         )?;
-        let s0 = forward_packed_batch(&model, &[req_img_a.clone()], 0, FaultInjection::default())?;
-        let s1 = forward_packed_batch(&model, &[req_txt.clone()], 0, FaultInjection::default())?;
-        let s2 = forward_packed_batch(&model, &[req_img_b.clone()], 0, FaultInjection::default())?;
+        let s0 = forward_packed_batch(
+            &model,
+            std::slice::from_ref(&req_img_a),
+            0,
+            FaultInjection::default(),
+        )?;
+        let s1 = forward_packed_batch(
+            &model,
+            std::slice::from_ref(&req_txt),
+            0,
+            FaultInjection::default(),
+        )?;
+        let s2 = forward_packed_batch(
+            &model,
+            std::slice::from_ref(&req_img_b),
+            0,
+            FaultInjection::default(),
+        )?;
 
         let err0 = max_seq_diff(&packed[0], &s0[0])?;
         let err1 = max_seq_diff(&packed[1], &s1[0])?;
@@ -670,7 +689,7 @@ pub fn run_default_harness() -> Result<VisionInfusionReport, String> {
         let zero_init_model = MultimodalTinyModel::build(arch, true);
         let zero_init_out = forward_packed_batch(
             &zero_init_model,
-            &[req_img_a.clone()],
+            std::slice::from_ref(&req_img_a),
             0,
             FaultInjection::default(),
         )?;
@@ -709,7 +728,7 @@ pub fn run_default_harness() -> Result<VisionInfusionReport, String> {
     // 1. Misrouted text token sent through nonzero vision-only FFN & attention deltas
     let bad_route = forward_packed_batch(
         &full_inf,
-        &[req_txt.clone()],
+        std::slice::from_ref(&req_txt),
         0,
         FaultInjection {
             misroute_text_to_vision_branch: true,
@@ -730,7 +749,7 @@ pub fn run_default_harness() -> Result<VisionInfusionReport, String> {
     // 2. Altered causal/within-image attention mask
     let bad_mask = forward_packed_batch(
         &full_inf,
-        &[req_img_a.clone()],
+        std::slice::from_ref(&req_img_a),
         0,
         FaultInjection {
             break_causal_mask: true,
@@ -770,11 +789,15 @@ pub fn run_default_harness() -> Result<VisionInfusionReport, String> {
     });
 
     // 4. Gather/scatter permutation bug in separate encoder
-    let ref_sep =
-        forward_packed_batch(&sep_enc, &[req_img_a.clone()], 0, FaultInjection::default())?;
+    let ref_sep = forward_packed_batch(
+        &sep_enc,
+        std::slice::from_ref(&req_img_a),
+        0,
+        FaultInjection::default(),
+    )?;
     let bad_gs = forward_packed_batch(
         &sep_enc,
-        &[req_img_a.clone()],
+        std::slice::from_ref(&req_img_a),
         0,
         FaultInjection {
             corrupt_gather_scatter_order: true,

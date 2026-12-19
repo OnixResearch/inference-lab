@@ -96,10 +96,10 @@ pub fn dynamic_chunk_bytes(
         let mut dot = 0.0_f64;
         let mut na = 0.0_f64;
         let mut nb = 0.0_f64;
-        for d in 0..HNET_DIM {
-            dot += embeds[i - 1][d] * embeds[i][d];
-            na += embeds[i - 1][d] * embeds[i - 1][d];
-            nb += embeds[i][d] * embeds[i][d];
+        for (&a, &b) in embeds[i - 1].iter().zip(embeds[i].iter()) {
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
         }
         let denom = (na * nb).sqrt();
         if !denom.is_finite() || denom <= 1.0e-12 {

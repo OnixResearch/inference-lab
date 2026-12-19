@@ -203,10 +203,7 @@ pub fn execute_reference_kernel(
         }
         let probs = softmax_stable(&scores)?;
         for d in 0..d_head {
-            let mut sum = 0.0_f64;
-            for (j, &p) in probs.iter().enumerate() {
-                sum += p * v[j][d];
-            }
+            let sum: f64 = probs.iter().zip(v.iter()).map(|(&p, row)| p * row[d]).sum();
             out.push(check_finite(sum, "kernel_out")?);
         }
     }

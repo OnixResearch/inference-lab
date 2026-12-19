@@ -192,8 +192,8 @@ impl MiniTriHybridBlock {
         let mut wv = [[0.0_f64; D_MODEL]; D_MODEL];
         for d in 0..D_MODEL {
             decay[d] = 0.70 + 0.20 * sigmoid(det_weight(7301, d, 1.0));
-            for k in 0..CONV_KERNEL {
-                conv_w[d][k] = det_weight(7305 + d * 7, k, 0.45);
+            for (k, slot) in conv_w[d].iter_mut().enumerate() {
+                *slot = det_weight(7305 + d * 7, k, 0.45);
             }
             for c in 0..D_MODEL {
                 wq[d][c] = det_weight(7310, d * D_MODEL + c, 0.35);

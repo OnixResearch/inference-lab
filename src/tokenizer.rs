@@ -130,7 +130,7 @@ impl ReferenceBpeTokenizer {
                 .max_by_key(|sp| sp.text.len());
             if let Some(sp) = matched {
                 if plain_start < cursor {
-                    tokens.extend(self.bpe_encode_bytes(text[plain_start..cursor].as_bytes()));
+                    tokens.extend(self.bpe_encode_bytes(&text.as_bytes()[plain_start..cursor]));
                 }
                 tokens.push(sp.id);
                 cursor += sp.text.len();
@@ -141,7 +141,7 @@ impl ReferenceBpeTokenizer {
             }
         }
         if plain_start < text.len() {
-            tokens.extend(self.bpe_encode_bytes(text[plain_start..].as_bytes()));
+            tokens.extend(self.bpe_encode_bytes(&text.as_bytes()[plain_start..]));
         }
         tokens
     }

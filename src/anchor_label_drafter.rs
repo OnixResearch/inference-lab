@@ -189,8 +189,8 @@ pub fn run_recovery_arm(
 
     for _step in 0..grad_steps {
         for (ri, ro) in rollouts.iter().enumerate() {
-            for pos in 0..ROLLOUT_LEN {
-                let q = softmax8(&drafter_logits[ri][pos])?;
+            for (pos, logits) in drafter_logits[ri].iter_mut().enumerate().take(ROLLOUT_LEN) {
+                let q = softmax8(logits)?;
                 let p = &ro.target_probs[pos];
                 let (alpha, _) = exact_speculative_step(p, &q, true)?;
 
@@ -219,7 +219,7 @@ pub fn run_recovery_arm(
                 if weight > 0.0 {
                     for v in 0..VOCAB_SIZE {
                         // Exact KL(p || q) gradient wrt logit_v is (q_v - p_v)
-                        drafter_logits[ri][pos][v] -= lr * weight * (q[v] - p[v]);
+                        logits[v] -= lr * weight * (q[v] - p[v]);
                     }
                 }
             }
@@ -234,7 +234,7 @@ pub fn run_recovery_arm(
     for (ri, ro) in rollouts.iter().enumerate() {
         let mut prod_accept = 1.0_f64;
         let mut expected_len = 1.0_f64; // bonus token included in standard speculative decoding
-        for pos in 0..ROLLOUT_LEN {
+        for (pos, logits) in drafter_logits[ri].iter().enumerate().take(ROLLOUT_LEN) {
             let is_sup = match method {
                 DrafterRecoveryMethod::NaiveOffPolicyTruncated => pos <= ro.first_rejection_pos,
                 DrafterRecoveryMethod::AnchorLabelRelabelling => {
@@ -246,7 +246,7 @@ pub fn run_recovery_arm(
             if is_sup {
                 supervised_positions += 1;
             }
-            let q = softmax8(&drafter_logits[ri][pos])?;
+            let q = softmax8(logits)?;
             let (alpha, drift) =
                 exact_speculative_step(&ro.target_probs[pos], &q, lossless_verify)?;
             sum_alpha += alpha;

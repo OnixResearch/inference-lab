@@ -12,7 +12,7 @@
 //!   (A) Restart-per-candidate execution,
 //!   (B) Full-fidelity persistent tier,
 //!   (C) Fast screening tier + full-fidelity persistent validation (plus explicitly scoped optional
-//!       reduced-layer tier never treated as whole-model quality/latency).
+//!   reduced-layer tier never treated as whole-model quality/latency).
 //! - External evaluator & run-owned isolation: verifies immutable weight digest before/after every
 //!   candidate, resets KV/recurrent/workspace/RNG/globals, forces worker restart (recording verified
 //!   termination, not just stop request) on contamination/weight-mutation/exception/stale-graph.

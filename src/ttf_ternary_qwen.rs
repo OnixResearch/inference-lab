@@ -99,7 +99,7 @@ pub fn quantize_pack_ternary(
 }
 
 pub fn pack_trits_5_per_byte(trits: &[i8]) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::with_capacity((trits.len() + 4) / 5);
+    let mut bytes = Vec::with_capacity(trits.len().div_ceil(5));
     for chunk in trits.chunks(5) {
         let mut acc: u8 = 0;
         let mut mult: u8 = 1;
@@ -124,7 +124,7 @@ pub fn pack_trits_5_per_byte(trits: &[i8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn unpack_trits_5_per_byte(packed: &[u8], total_trits: usize) -> Result<Vec<i8>, String> {
-    let needed_bytes = (total_trits + 4) / 5;
+    let needed_bytes = total_trits.div_ceil(5);
     if packed.len() != needed_bytes {
         return Err("packed byte length mismatch".into());
     }

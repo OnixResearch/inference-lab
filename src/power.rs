@@ -370,7 +370,7 @@ fn default_breakdown() -> PhaseTimingBreakdown {
 /// Run the Issue #43 protocol qualification controls:
 /// known-equivalent, wrong-but-fast, order-drift, invalid-axis, and broken-telemetry controls.
 pub fn run_default_harness() -> PowerContractReport {
-    let arms = vec![
+    let arms = [
         // 1. Known-equivalent candidate -> no_benefit, no sensor -> energy unavailable
         CadenceExperimentArm {
             arm_name: "control-known-equivalent".into(),
