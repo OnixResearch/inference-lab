@@ -13,7 +13,7 @@ use inference_lab::{
     batch8, batch9, batch_common, biollm_protocol, blink_cpu_free_serving, clairic_extraction,
     compact_hybrids, cpu_contention, decode_megakernels, deepseek_ref, deepseek_spark, diffusion,
     disagg_kv_transfer, djev_protocol, drafter_opd_replay, drafting, engram_nvme_io,
-    exl3_longctx_quant, expert_placement, flash_topk, ggml_ops, graphical_sampling,
+    exl3_longctx_quant, exl3_moe_spec_guard, expert_placement, flash_topk, ggml_ops, graphical_sampling,
     harness_lora_compare, hetero_rollout, hnet_byte_modeling, hypertune_kv_adapters,
     inkling_mini_serve, inkling_residuals, intervention_replay, k2_uno_mova, kernel_opt,
     knowledgator_sys1_extract, kv_compression, kv_routing, latent_feedback, latent_soft_codec,
@@ -105,6 +105,7 @@ Batch 6 commands (#47-#51, #53-#55, #57, #59, #61):
   adv-spec-reasoning      Issue #47 Adversarial speculative reasoning drafts vs unbiased drafts & slot noise
   nvme-coalescing         Issue #48 NVMe interrupt coalescing controlled host variable for SSD-paged tables
   engram-nvme-io          Engram SSD-paged embedding I/O analyzer (pread vs io_uring vs O_DIRECT vs packed 4KB)
+  exl3-moe-spec-guard     EXL3 MoE SM121a compact-grid SM saturation, SPEC_K concurrency Pareto & KV guard
   harness-lora-compare    Issue #49 Harness-specific LoRA vs base/prompt/harness & overlap contamination audit
   latent-feedback         Issue #50 Data-limited latent feedback vs matched-FLOP extra-epoch control
   simplehc-mhc            Issue #51 SimpleHC vs DeepSeek mHC (Sinkhorn-Knopp) overhead & loss beside #33
@@ -252,6 +253,7 @@ enum Command {
     DisaggKvTransfer(PathBuf),
     SparkRdmaTp(PathBuf, Option<PathBuf>),
     EngramNvmeIo(PathBuf, Option<PathBuf>),
+    Exl3MoeSpecGuard(PathBuf),
     SparkKvCheckpoint(PathBuf),
     SparkCopyDrafter(PathBuf),
     HypertuneKvAdapters(PathBuf),
@@ -461,6 +463,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "adv-spec-reasoning" => Ok(Command::AdvSpecReasoning(out)),
                 "nvme-coalescing" => Ok(Command::NvmeCoalescing(out, None)),
                 "engram-nvme-io" => Ok(Command::EngramNvmeIo(out, None)),
+                "exl3-moe-spec-guard" => Ok(Command::Exl3MoeSpecGuard(out)),
                 "harness-lora-compare" => Ok(Command::HarnessLoraCompare(out)),
                 "latent-feedback" => Ok(Command::LatentFeedback(out)),
                 "simplehc-mhc" => Ok(Command::SimpleHcMhc(out)),
@@ -1187,6 +1190,14 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
+        Command::Exl3MoeSpecGuard(path) => {
+            let report = exl3_moe_spec_guard::run_default_harness()?;
+            let inputs = exl3_moe_spec_guard::inputs_json(&report);
+            let results = exl3_moe_spec_guard::results_json(&report);
+            let summary = exl3_moe_spec_guard::summary_markdown(&report);
+            publish(&path, &inputs, &results, &summary)?;
+            Ok(summary)
+        }
         Command::SparkKvCheckpoint(path) => {
             let report = spark_kv_checkpoint::run_default_harness()?;
             let inputs = spark_kv_checkpoint::inputs_json(&report);
@@ -1783,6 +1794,7 @@ mod tests {
             "adv-spec-reasoning",
             "nvme-coalescing",
             "engram-nvme-io",
+            "exl3-moe-spec-guard",
             "harness-lora-compare",
             "latent-feedback",
             "simplehc-mhc",

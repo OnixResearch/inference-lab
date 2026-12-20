@@ -34,6 +34,7 @@ pub mod drafter_opd_replay;
 pub mod drafting;
 pub mod engram_nvme_io;
 pub mod exl3_longctx_quant;
+pub mod exl3_moe_spec_guard;
 pub mod expert_placement;
 pub mod flash_topk;
 pub mod fod_re_infer;
