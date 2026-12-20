@@ -12,9 +12,9 @@
 
 use std::fmt::Write as FmtWrite;
 
-use crate::json::{finite_f64, quote, sha256_hex};
+use crate::json::{finite_f64, opt_f64, quote, sha256_hex};
 use crate::json_parse::{
-    get_bool, get_f64, get_opt_usize, get_required, get_str, get_usize, parse_json,
+    get_bool, get_f64, get_opt_f64, get_opt_usize, get_required, get_str, get_usize, parse_json,
 };
 use crate::provenance::{ExecutionClass, HardwareGate, OutcomeStatus};
 
@@ -40,8 +40,11 @@ pub struct MeasuredScenario {
     pub uring_buf_p50_us: f64,
     pub uring_odirect_p50_us: f64,
     pub uring_odirect_p90_us: f64,
+    pub uring_odirect_packed_p50_us: Option<f64>,
+    pub uring_odirect_packed_p90_us: Option<f64>,
     pub speedup_uring_odirect_p50: f64,
     pub speedup_uring_odirect_p90: f64,
+    pub speedup_packed_vs_split_p50: Option<f64>,
     pub saved_ms_p50: f64,
     pub outcome: OutcomeStatus,
 }
@@ -175,8 +178,11 @@ pub fn run_default_harness() -> Result<EngramNvmeIoReport, String> {
             uring_buf_p50_us: 600.0,
             uring_odirect_p50_us: 420.0,
             uring_odirect_p90_us: 510.0,
+            uring_odirect_packed_p50_us: None,
+            uring_odirect_packed_p90_us: None,
             speedup_uring_odirect_p50: 1500.0 / 420.0,
             speedup_uring_odirect_p90: 1950.0 / 510.0,
+            speedup_packed_vs_split_p50: None,
             saved_ms_p50: (1500.0 - 420.0) / 1000.0,
             outcome: OutcomeStatus::Accepted,
         },
@@ -189,8 +195,11 @@ pub fn run_default_harness() -> Result<EngramNvmeIoReport, String> {
             uring_buf_p50_us: 1350.0,
             uring_odirect_p50_us: 780.0,
             uring_odirect_p90_us: 860.0,
+            uring_odirect_packed_p50_us: None,
+            uring_odirect_packed_p90_us: None,
             speedup_uring_odirect_p50: 4000.0 / 780.0,
             speedup_uring_odirect_p90: 4900.0 / 860.0,
+            speedup_packed_vs_split_p50: None,
             saved_ms_p50: (4000.0 - 780.0) / 1000.0,
             outcome: OutcomeStatus::Accepted,
         },
@@ -258,20 +267,39 @@ pub fn run_measured_json(raw: &str) -> Result<EngramNvmeIoReport, String> {
             get_f64(item, "W4_pread32_buf_p90_us")?,
             "W4_pread32_buf_p90_us",
         )?;
-        let ur_buf50 =
-            check_pos_finite(get_f64(item, "v3_uring_buf_p50_us")?, "v3_uring_buf_p50_us")?;
+        let ur_buf50 = check_pos_finite(
+            get_opt_f64(item, "v3_uring_buf_p50_us")?.unwrap_or(pre50),
+            "v3_uring_buf_p50_us",
+        )?;
         let ur_dir50 = check_pos_finite(
-            get_f64(item, "v3_uring_odirect_p50_us")?,
+            get_f64(item, "v3_uring_odirect_p50_us")
+                .or_else(|_| get_f64(item, "W6_uring_odirect_split_p50_us"))?,
             "v3_uring_odirect_p50_us",
         )?;
         let ur_dir90 = check_pos_finite(
-            get_f64(item, "v3_uring_odirect_p90_us")?,
+            get_f64(item, "v3_uring_odirect_p90_us")
+                .or_else(|_| get_f64(item, "W6_uring_odirect_split_p90_us"))?,
             "v3_uring_odirect_p90_us",
         )?;
+        let packed50 = match get_opt_f64(item, "v3_uring_odirect_packed_p50_us")?
+            .or(get_opt_f64(item, "W7_uring_odirect_packed_p50_us")?)
+        {
+            Some(v) => Some(check_pos_finite(v, "v3_uring_odirect_packed_p50_us")?),
+            None => None,
+        };
+        let packed90 = match get_opt_f64(item, "v3_uring_odirect_packed_p90_us")?
+            .or(get_opt_f64(item, "W7_uring_odirect_packed_p90_us")?)
+        {
+            Some(v) => Some(check_pos_finite(v, "v3_uring_odirect_packed_p90_us")?),
+            None => None,
+        };
 
-        let sp50 = pre50 / ur_dir50;
-        let sp90 = pre90 / ur_dir90;
-        let saved_ms = (pre50 - ur_dir50) / 1000.0;
+        let best50 = packed50.unwrap_or(ur_dir50);
+        let best90 = packed90.unwrap_or(ur_dir90);
+        let sp50 = pre50 / best50;
+        let sp90 = pre90 / best90;
+        let sp_packed_vs_split = packed50.map(|p| ur_dir50 / p);
+        let saved_ms = (pre50 - best50) / 1000.0;
         if sp50 > max_p50_speedup {
             max_p50_speedup = sp50;
         }
@@ -298,8 +326,11 @@ pub fn run_measured_json(raw: &str) -> Result<EngramNvmeIoReport, String> {
             uring_buf_p50_us: ur_buf50,
             uring_odirect_p50_us: ur_dir50,
             uring_odirect_p90_us: ur_dir90,
+            uring_odirect_packed_p50_us: packed50,
+            uring_odirect_packed_p90_us: packed90,
             speedup_uring_odirect_p50: sp50,
             speedup_uring_odirect_p90: sp90,
+            speedup_packed_vs_split_p50: sp_packed_vs_split,
             saved_ms_p50: saved_ms,
             outcome: sc_outcome,
         });
@@ -309,8 +340,16 @@ pub fn run_measured_json(raw: &str) -> Result<EngramNvmeIoReport, String> {
         && scenarios
             .iter()
             .all(|s| s.outcome == OutcomeStatus::Accepted);
+    let all_packed_win = !scenarios.is_empty()
+        && scenarios
+            .iter()
+            .all(|s| s.speedup_packed_vs_split_p50.is_some_and(|sp| sp >= 1.0));
     let selected_backend = if all_ok {
-        Some("engram_fast_v3_iouring_odirect".into())
+        if all_packed_win {
+            Some("engram_fast_v3_iouring_odirect_packed".into())
+        } else {
+            Some("engram_fast_v3_iouring_odirect".into())
+        }
     } else {
         None
     };
@@ -436,7 +475,7 @@ pub fn results_json(report: &EngramNvmeIoReport) -> String {
         };
         writeln!(
             out,
-            "    {{\"scenario\": {}, \"n_tokens\": {}, \"misses\": {}, \"pread32_buf_p50_us\": {}, \"pread32_buf_p90_us\": {}, \"uring_buf_p50_us\": {}, \"uring_odirect_p50_us\": {}, \"uring_odirect_p90_us\": {}, \"speedup_uring_odirect_p50\": {}, \"speedup_uring_odirect_p90\": {}, \"saved_ms_p50\": {}, \"outcome\": {}}}{comma}",
+            "    {{\"scenario\": {}, \"n_tokens\": {}, \"misses\": {}, \"pread32_buf_p50_us\": {}, \"pread32_buf_p90_us\": {}, \"uring_buf_p50_us\": {}, \"uring_odirect_p50_us\": {}, \"uring_odirect_p90_us\": {}, \"uring_odirect_packed_p50_us\": {}, \"uring_odirect_packed_p90_us\": {}, \"speedup_uring_odirect_p50\": {}, \"speedup_uring_odirect_p90\": {}, \"speedup_packed_vs_split_p50\": {}, \"saved_ms_p50\": {}, \"outcome\": {}}}{comma}",
             quote(&s.scenario),
             s.n_tokens,
             s.misses,
@@ -445,8 +484,11 @@ pub fn results_json(report: &EngramNvmeIoReport) -> String {
             finite_f64(s.uring_buf_p50_us),
             finite_f64(s.uring_odirect_p50_us),
             finite_f64(s.uring_odirect_p90_us),
+            opt_f64(s.uring_odirect_packed_p50_us),
+            opt_f64(s.uring_odirect_packed_p90_us),
             finite_f64(s.speedup_uring_odirect_p50),
             finite_f64(s.speedup_uring_odirect_p90),
+            opt_f64(s.speedup_packed_vs_split_p50),
             finite_f64(s.saved_ms_p50),
             quote(s.outcome.as_str()),
         )
@@ -591,6 +633,30 @@ mod tests {
         assert!(report.decode_c1_saved_ms > 1.2);
         assert!(report.decode_c4_saved_ms > 3.2);
         assert!(report.max_p90_speedup > 6.0);
+    }
+
+    #[test]
+    fn packed_4kb_nvme_measurement_selects_packed_backend() {
+        let raw = r#"{
+            "host_label": "spark-e442-gb10-nvme",
+            "unified_memory_host": true,
+            "disjoint_ranges": true,
+            "bit_mismatches": 0,
+            "dim": 256,
+            "block_size": 32,
+            "scenarios": [
+                {"scenario": "c=1_K4_30misses", "n_tokens": 5, "misses": 30, "W4_pread32_buf_p50_us": 1648.24, "W4_pread32_buf_p90_us": 2526.84, "W6_uring_odirect_split_p50_us": 395.83, "W6_uring_odirect_split_p90_us": 640.31, "W7_uring_odirect_packed_p50_us": 295.44, "W7_uring_odirect_packed_p90_us": 298.28},
+                {"scenario": "c=4_K4_120misses", "n_tokens": 20, "misses": 120, "W4_pread32_buf_p50_us": 4033.43, "W4_pread32_buf_p90_us": 4432.03, "W6_uring_odirect_split_p50_us": 755.16, "W6_uring_odirect_split_p90_us": 787.94, "W7_uring_odirect_packed_p50_us": 415.09, "W7_uring_odirect_packed_p90_us": 490.40}
+            ]
+        }"#;
+        let report = run_measured_json(raw).unwrap();
+        assert_eq!(
+            report.selected_backend.as_deref(),
+            Some("engram_fast_v3_iouring_odirect_packed")
+        );
+        assert!(report.max_p50_speedup > 9.7);
+        assert!(report.max_p90_speedup > 9.0);
+        assert!(report.decode_c4_saved_ms > 3.6);
     }
 
     #[test]
