@@ -12,23 +12,23 @@ use inference_lab::{
     anchor_label_drafter, apple_nvidia_sidecar, batch2, batch3, batch4, batch5, batch6, batch7,
     batch8, batch9, batch_common, biollm_protocol, blink_cpu_free_serving, clairic_extraction,
     compact_hybrids, cpu_contention, decode_megakernels, deepseek_ref, deepseek_spark, diffusion,
-    disagg_kv_transfer, djev_protocol, drafter_opd_replay, drafting, exl3_longctx_quant,
-    expert_placement, flash_topk, ggml_ops, graphical_sampling, harness_lora_compare,
-    hetero_rollout, hnet_byte_modeling, hypertune_kv_adapters, inkling_mini_serve,
-    inkling_residuals, intervention_replay, k2_uno_mova, kernel_opt, knowledgator_sys1_extract,
-    kv_compression, kv_routing, latent_feedback, latent_soft_codec, learned_compiler,
-    lfm3_d1_decision, lifecycle, ling_fp8kv_alloc_cap, link_sparse_attention, linquant_recurrent,
-    loop_kv_compression, macaq_r, maya_ik2_serve, mimo_hysparse2_kv, mit_qda_quant, mla_comparison,
-    modular_check_routing, moe_spec_roofline, mtp_decoder, native_recurrent_bench, nemotron_spark,
-    nemotron_ssm_rsi, nvfp4_mxfp8, nvme_coalescing, parasite_feature_control, pdl_breakable_graphs,
-    perseus_mpk_rdma, phoenix_nano, power, proof_completion, qsa_state_coherence, quark_eval,
-    qwen35_neuron_steering, qwen38_longbook_gdn, qwen38_qsa, qwen38_quant, qwen4_moe_qualify,
-    related_work, rsi_bench, rwkv_ggml, rwkv_leaf, saber_dflash2_power, seed, serving_bench,
-    serving_hill_climb, silicon_codesign_audit, simplehc_mhc, spark_copydrafter, spark_engines,
-    spark_kv_checkpoint, spark_rdma_tp, sparse_moe, split_m2_p150, stage, structured_read,
-    tensorlean_kernel_verify, theta_weight_space, tiered_eval, tkcc_hillclimb_profile, tokenizer,
-    trace, ttf_ternary_qwen, tufazip_online_codec, unlimited_ocr_longdoc, varloop_budget_protocol,
-    vision_infusion,
+    disagg_kv_transfer, djev_protocol, drafter_opd_replay, drafting, engram_nvme_io,
+    exl3_longctx_quant, expert_placement, flash_topk, ggml_ops, graphical_sampling,
+    harness_lora_compare, hetero_rollout, hnet_byte_modeling, hypertune_kv_adapters,
+    inkling_mini_serve, inkling_residuals, intervention_replay, k2_uno_mova, kernel_opt,
+    knowledgator_sys1_extract, kv_compression, kv_routing, latent_feedback, latent_soft_codec,
+    learned_compiler, lfm3_d1_decision, lifecycle, ling_fp8kv_alloc_cap, link_sparse_attention,
+    linquant_recurrent, loop_kv_compression, macaq_r, maya_ik2_serve, mimo_hysparse2_kv,
+    mit_qda_quant, mla_comparison, modular_check_routing, moe_spec_roofline, mtp_decoder,
+    native_recurrent_bench, nemotron_spark, nemotron_ssm_rsi, nvfp4_mxfp8, nvme_coalescing,
+    parasite_feature_control, pdl_breakable_graphs, perseus_mpk_rdma, phoenix_nano, power,
+    proof_completion, qsa_state_coherence, quark_eval, qwen35_neuron_steering, qwen38_longbook_gdn,
+    qwen38_qsa, qwen38_quant, qwen4_moe_qualify, related_work, rsi_bench, rwkv_ggml, rwkv_leaf,
+    saber_dflash2_power, seed, serving_bench, serving_hill_climb, silicon_codesign_audit,
+    simplehc_mhc, spark_copydrafter, spark_engines, spark_kv_checkpoint, spark_rdma_tp, sparse_moe,
+    split_m2_p150, stage, structured_read, tensorlean_kernel_verify, theta_weight_space,
+    tiered_eval, tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
+    unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion,
 };
 
 const HELP: &str = "\
@@ -104,6 +104,7 @@ Batch 5 commands (#32-#39, #42, #44-#46):
 Batch 6 commands (#47-#51, #53-#55, #57, #59, #61):
   adv-spec-reasoning      Issue #47 Adversarial speculative reasoning drafts vs unbiased drafts & slot noise
   nvme-coalescing         Issue #48 NVMe interrupt coalescing controlled host variable for SSD-paged tables
+  engram-nvme-io          Engram SSD-paged embedding I/O analyzer (pread vs io_uring vs O_DIRECT vs packed 4KB)
   harness-lora-compare    Issue #49 Harness-specific LoRA vs base/prompt/harness & overlap contamination audit
   latent-feedback         Issue #50 Data-limited latent feedback vs matched-FLOP extra-epoch control
   simplehc-mhc            Issue #51 SimpleHC vs DeepSeek mHC (Sinkhorn-Knopp) overhead & loss beside #33
@@ -250,6 +251,7 @@ enum Command {
     Batch6Suite(PathBuf),
     DisaggKvTransfer(PathBuf),
     SparkRdmaTp(PathBuf, Option<PathBuf>),
+    EngramNvmeIo(PathBuf, Option<PathBuf>),
     SparkKvCheckpoint(PathBuf),
     SparkCopyDrafter(PathBuf),
     HypertuneKvAdapters(PathBuf),
@@ -458,6 +460,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "batch5-suite" => Ok(Command::Batch5Suite(out)),
                 "adv-spec-reasoning" => Ok(Command::AdvSpecReasoning(out)),
                 "nvme-coalescing" => Ok(Command::NvmeCoalescing(out, None)),
+                "engram-nvme-io" => Ok(Command::EngramNvmeIo(out, None)),
                 "harness-lora-compare" => Ok(Command::HarnessLoraCompare(out)),
                 "latent-feedback" => Ok(Command::LatentFeedback(out)),
                 "simplehc-mhc" => Ok(Command::SimpleHcMhc(out)),
@@ -530,10 +533,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
             };
             match command.as_str() {
                 "nvme-coalescing" => Ok(Command::NvmeCoalescing(out, Some(input))),
+                "engram-nvme-io" => Ok(Command::EngramNvmeIo(out, Some(input))),
                 "serving-hill-climb" => Ok(Command::ServingHillClimb(out, Some(input))),
                 "spark-rdma-tp" => Ok(Command::SparkRdmaTp(out, Some(input))),
                 other => Err(format!(
-                    "`--input` is supported for `nvme-coalescing`, `serving-hill-climb`, and `spark-rdma-tp`, not `{other}`"
+                    "`--input` is supported for `nvme-coalescing`, `engram-nvme-io`, `serving-hill-climb`, and `spark-rdma-tp`, not `{other}`"
                 )),
             }
         }
@@ -1168,6 +1172,21 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
+        Command::EngramNvmeIo(path, input) => {
+            let report = match input {
+                Some(in_path) => {
+                    let raw = fs::read_to_string(&in_path)
+                        .map_err(|e| format!("failed to read {}: {e}", in_path.display()))?;
+                    engram_nvme_io::run_measured_json(&raw)?
+                }
+                None => engram_nvme_io::run_default_harness()?,
+            };
+            let inputs = engram_nvme_io::inputs_json(&report);
+            let results = engram_nvme_io::results_json(&report);
+            let summary = engram_nvme_io::summary_markdown(&report);
+            publish(&path, &inputs, &results, &summary)?;
+            Ok(summary)
+        }
         Command::SparkKvCheckpoint(path) => {
             let report = spark_kv_checkpoint::run_default_harness()?;
             let inputs = spark_kv_checkpoint::inputs_json(&report);
@@ -1763,6 +1782,7 @@ mod tests {
             "batch5-suite",
             "adv-spec-reasoning",
             "nvme-coalescing",
+            "engram-nvme-io",
             "harness-lora-compare",
             "latent-feedback",
             "simplehc-mhc",

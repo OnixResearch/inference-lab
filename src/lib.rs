@@ -32,6 +32,7 @@ pub mod disagg_kv_transfer;
 pub mod djev_protocol;
 pub mod drafter_opd_replay;
 pub mod drafting;
+pub mod engram_nvme_io;
 pub mod exl3_longctx_quant;
 pub mod expert_placement;
 pub mod flash_topk;
