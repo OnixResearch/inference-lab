@@ -38,6 +38,7 @@ pub mod expert_placement;
 pub mod flash_topk;
 pub mod fod_re_infer;
 pub mod ggml_ops;
+pub mod mxfp8_bmm_sm121;
 pub mod graphical_sampling;
 pub mod harness_lora_compare;
 pub mod hetero_rollout;
