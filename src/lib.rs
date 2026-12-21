@@ -38,6 +38,7 @@ pub mod exl3_moe_spec_guard;
 pub mod expert_placement;
 pub mod flash_topk;
 pub mod fod_re_infer;
+pub mod gb10_fp8_dual_spark;
 pub mod ggml_ops;
 pub mod mxfp8_bmm_sm121;
 pub mod graphical_sampling;

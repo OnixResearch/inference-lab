@@ -13,24 +13,23 @@ use inference_lab::{
     batch8, batch9, batch_common, biollm_protocol, blink_cpu_free_serving, clairic_extraction,
     compact_hybrids, cpu_contention, decode_megakernels, deepseek_ref, deepseek_spark, diffusion,
     disagg_kv_transfer, djev_protocol, drafter_opd_replay, drafting, engram_nvme_io,
-    exl3_longctx_quant, exl3_moe_spec_guard, expert_placement, flash_topk, ggml_ops, graphical_sampling,
-    harness_lora_compare, hetero_rollout, hnet_byte_modeling, hypertune_kv_adapters,
-    inkling_mini_serve, inkling_residuals, intervention_replay, k2_uno_mova, kernel_opt,
-    knowledgator_sys1_extract, kv_compression, kv_routing, latent_feedback, latent_soft_codec,
-    learned_compiler, lfm3_d1_decision, lifecycle, ling_fp8kv_alloc_cap, link_sparse_attention,
-    linquant_recurrent, loop_kv_compression, mac_pro_m2_ultra_superopt, macaq_r, maya_ik2_serve,
-    mimo_hysparse2_kv,
-    mit_qda_quant, mla_comparison, modular_check_routing, moe_spec_roofline, mtp_decoder,
-    native_recurrent_bench, nemotron_spark, nemotron_ssm_rsi, nvfp4_mxfp8, nvme_coalescing,
-    parasite_feature_control, pdl_breakable_graphs, perseus_mpk_rdma, phoenix_nano, power,
-    proof_completion, qsa_state_coherence, quark_eval, qwen35_neuron_steering, qwen38_longbook_gdn,
-    qwen38_qsa, qwen38_quant, qwen4_moe_qualify, related_work, rsi_bench, rwkv_ggml, rwkv_leaf,
-    saber_dflash2_power, seed, serving_bench, serving_hill_climb, silicon_codesign_audit,
-    simplehc_mhc, spark_copydrafter, spark_engines, spark_kv_checkpoint, spark_rdma_tp, sparse_moe,
-    split_m2_p150, stage, structured_read, tensorlean_kernel_verify, theta_weight_space,
-    tiered_eval, tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
-    unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion, wave10_sm121_stack,
-    wave11_exl3_w13_guard,
+    exl3_longctx_quant, exl3_moe_spec_guard, expert_placement, flash_topk, gb10_fp8_dual_spark,
+    ggml_ops, graphical_sampling, harness_lora_compare, hetero_rollout, hnet_byte_modeling,
+    hypertune_kv_adapters, inkling_mini_serve, inkling_residuals, intervention_replay, k2_uno_mova,
+    kernel_opt, knowledgator_sys1_extract, kv_compression, kv_routing, latent_feedback,
+    latent_soft_codec, learned_compiler, lfm3_d1_decision, lifecycle, ling_fp8kv_alloc_cap,
+    link_sparse_attention, linquant_recurrent, loop_kv_compression, mac_pro_m2_ultra_superopt,
+    macaq_r, maya_ik2_serve, mimo_hysparse2_kv, mit_qda_quant, mla_comparison,
+    modular_check_routing, moe_spec_roofline, mtp_decoder, native_recurrent_bench, nemotron_spark,
+    nemotron_ssm_rsi, nvfp4_mxfp8, nvme_coalescing, parasite_feature_control, pdl_breakable_graphs,
+    perseus_mpk_rdma, phoenix_nano, power, proof_completion, qsa_state_coherence, quark_eval,
+    qwen35_neuron_steering, qwen38_longbook_gdn, qwen38_qsa, qwen38_quant, qwen4_moe_qualify,
+    related_work, rsi_bench, rwkv_ggml, rwkv_leaf, saber_dflash2_power, seed, serving_bench,
+    serving_hill_climb, silicon_codesign_audit, simplehc_mhc, spark_copydrafter, spark_engines,
+    spark_kv_checkpoint, spark_rdma_tp, sparse_moe, split_m2_p150, stage, structured_read,
+    tensorlean_kernel_verify, theta_weight_space, tiered_eval, tkcc_hillclimb_profile, tokenizer,
+    trace, ttf_ternary_qwen, tufazip_online_codec, unlimited_ocr_longdoc, varloop_budget_protocol,
+    vision_infusion, wave10_sm121_stack, wave11_exl3_w13_guard,
 };
 
 const HELP: &str = "\
@@ -309,6 +308,7 @@ enum Command {
     ThetaVerifyLineage { input: PathBuf, out: PathBuf },
     ModularCheckRouting(PathBuf),
     LatentSoftCodec(PathBuf),
+    Gb10Fp8DualSpark(PathBuf),
 }
 
 fn parse_nemotron_ssm_mode(
@@ -526,6 +526,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "nemotron-ssm-rsi" => Ok(Command::NemotronSsmRsi(out)),
                 "qwen4-moe-qualify" => Ok(Command::Qwen4MoeQualify(out)),
                 "theta-weight-space" => Ok(Command::ThetaWeightSpace(out)),
+                "gb10-fp8-dual-spark" => Ok(Command::Gb10Fp8DualSpark(out)),
                 "modular-check-routing" | "latent-soft-codec" => Err(format!(
                     "command `{command}` is default-off and requires `--enable-experiment`"
                 )),
@@ -1578,6 +1579,9 @@ fn run(command: Command) -> Result<String, String> {
             publish_with_manifest(&path, &inputs, &results, &summary, &manifest)?;
             Ok(summary)
         }
+        Command::Gb10Fp8DualSpark(_) => {
+            Err("gb10-fp8-dual-spark must be dispatched via run_with_status".into())
+        }
     }
 }
 
@@ -1736,6 +1740,18 @@ fn run_with_status(command: Command) -> Result<RunOutcome, String> {
                 Ok(RunOutcome::GateRejected(summary))
             }
         }
+        Command::Gb10Fp8DualSpark(out) => {
+            let suite = gb10_fp8_dual_spark::run_default_qualification_suite();
+            let inputs = gb10_fp8_dual_spark::suite_inputs_json();
+            let results = gb10_fp8_dual_spark::suite_results_json(&suite);
+            let summary = gb10_fp8_dual_spark::suite_summary_md(&suite);
+            publish(&out, &inputs, &results, &summary)?;
+            if suite.suite_verdict.is_pass() {
+                Ok(RunOutcome::Accepted(summary))
+            } else {
+                Ok(RunOutcome::GateRejected(summary))
+            }
+        }
         other => run(other).map(RunOutcome::Accepted),
     }
 }
@@ -1884,6 +1900,7 @@ mod tests {
             "nemotron-ssm-rsi",
             "qwen4-moe-qualify",
             "theta-weight-space",
+            "gb10-fp8-dual-spark",
         ] {
             assert!(parse(&[cmd.into(), "--out".into(), "out-dir".into()]).is_ok());
         }

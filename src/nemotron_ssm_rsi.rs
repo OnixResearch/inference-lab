@@ -3459,15 +3459,11 @@ pub fn run_default_harness() -> NemotronSsmRsiReport {
     {
         let mut zero_sender = sender_ep1;
         for layer in &mut zero_sender.layers {
-            for v in &mut layer.values {
-                *v = 0.0;
-            }
+            layer.values.fill(0.0);
         }
         let mut zero_recv = recv_ep1;
         for layer in &mut zero_recv.layers {
-            for v in &mut layer.values {
-                *v = 0.0;
-            }
+            layer.values.fill(0.0);
         }
         let rec = execute_ssm_injection(&SsmInjectionRequest {
             request_id: "nc15-zero-scout-at-t0".into(),
@@ -4419,9 +4415,7 @@ mod tests {
         let sender = synthetic_snapshot("s-t0", "ep-1", &[44, 48], 0, 111);
         let mut zero_recv = synthetic_snapshot("r-t0", "ep-1", &[44, 48], 0, 222);
         for l in &mut zero_recv.layers {
-            for v in &mut l.values {
-                *v = 0.0;
-            }
+            l.values.fill(0.0);
         }
 
         // Legal at PrePrefillT0

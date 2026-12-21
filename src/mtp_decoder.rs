@@ -383,15 +383,9 @@ impl PoisonedKvCache {
             self.rollback_count += 1;
         }
         for slot in new_valid_len..self.capacity {
-            for x in &mut self.k_slots[slot] {
-                *x = POISON_SENTINEL;
-            }
-            for x in &mut self.v_slots[slot] {
-                *x = POISON_SENTINEL;
-            }
-            for x in &mut self.hidden_slots[slot] {
-                *x = POISON_SENTINEL;
-            }
+            self.k_slots[slot].fill(POISON_SENTINEL);
+            self.v_slots[slot].fill(POISON_SENTINEL);
+            self.hidden_slots[slot].fill(POISON_SENTINEL);
         }
         self.valid_len = new_valid_len;
         Ok(())
@@ -400,15 +394,9 @@ impl PoisonedKvCache {
     pub fn reset_and_poison(&mut self) {
         self.valid_len = 0;
         for slot in 0..self.capacity {
-            for x in &mut self.k_slots[slot] {
-                *x = POISON_SENTINEL;
-            }
-            for x in &mut self.v_slots[slot] {
-                *x = POISON_SENTINEL;
-            }
-            for x in &mut self.hidden_slots[slot] {
-                *x = POISON_SENTINEL;
-            }
+            self.k_slots[slot].fill(POISON_SENTINEL);
+            self.v_slots[slot].fill(POISON_SENTINEL);
+            self.hidden_slots[slot].fill(POISON_SENTINEL);
         }
     }
 
