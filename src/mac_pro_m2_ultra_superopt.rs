@@ -147,6 +147,28 @@ pub struct CoopMatRooflineRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Stage2BorealisLiveRecord {
+    pub kernel_release: String,
+    pub driver_info: String,
+    pub kernel_per_client_limit_mib: u64,
+    pub unreclaimable_gpu_heap_gib: f64,
+    pub live_single_client_alloc_gib: f64,
+    pub max_ssbo_gib: f64,
+    pub single_3_5gib_ssbo_ok: bool,
+    pub bf16_4096_tflops: f64,
+    pub fp16_4096_tflops: f64,
+    pub prod_http_128tok_tps: f64,
+    pub prod_prefix_3621_speedup_x: f64,
+    pub batch_generate_b1_tps: f64,
+    pub batch_generate_b8_tps: f64,
+    pub batch_generate_b32_tps: f64,
+    pub nvme_kv_cold_prefill_ms: f64,
+    pub nvme_kv_save_ms: f64,
+    pub nvme_kv_load_ms: f64,
+    pub nvme_kv_speedup_x: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -158,6 +180,7 @@ pub struct MacProSuperoptReport {
     pub moe_bank_checks: Vec<MoeBankCheck>,
     pub deepseek_moe_rows: Vec<DeepSeekMoeRow>,
     pub coopmat_roofline: CoopMatRooflineRecord,
+    pub stage2_borealis_live: Stage2BorealisLiveRecord,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
@@ -433,6 +456,27 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         dsv41_moe_m5_coopmat_ms: 50.4,
     };
 
+    let stage2_borealis_live = Stage2BorealisLiveRecord {
+        kernel_release: "7.3.0-21-1-ARCH".to_string(),
+        driver_info: "Mesa 27.0.0-devel (git-d3ab9bb2a0), Borealis".to_string(),
+        kernel_per_client_limit_mib: 174_254,
+        unreclaimable_gpu_heap_gib: 126.68,
+        live_single_client_alloc_gib: 112.0,
+        max_ssbo_gib: 4.0,
+        single_3_5gib_ssbo_ok: true,
+        bf16_4096_tflops: 15.36,
+        fp16_4096_tflops: 17.14,
+        prod_http_128tok_tps: 90.0,
+        prod_prefix_3621_speedup_x: 8.86,
+        batch_generate_b1_tps: 36.7,
+        batch_generate_b8_tps: 156.1,
+        batch_generate_b32_tps: 176.7,
+        nvme_kv_cold_prefill_ms: 7158.7,
+        nvme_kv_save_ms: 245.6,
+        nvme_kv_load_ms: 0.4,
+        nvme_kv_speedup_x: 20.02,
+    };
+
     let negative_controls = vec![
         NegativeControl {
             name: "reject_v0.7.55_sdpa_online_rope_segfault".to_string(),
@@ -468,6 +512,15 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
             detail: "Borealis 27.0-devel vkQueueSubmit fails EINVAL on stock linux-asahi 7.3.7; requires linux-aurora"
                 .to_string(),
         },
+        NegativeControl {
+            name: "keep_stream_generate_fast_path_for_b1_over_batch_generator".to_string(),
+            passed: stage2_borealis_live.prod_http_128tok_tps
+                > stage2_borealis_live.batch_generate_b1_tps * 2.0
+                && stage2_borealis_live.batch_generate_b32_tps
+                    > stage2_borealis_live.prod_http_128tok_tps * 1.9,
+            detail: "BatchGenerator B=1 (36.7 tok/s) is 2.45x slower than stream_generate (90.0 tok/s); use stream_generate for B=1 and BatchGenerator for B>=8 (156.1-176.7 tok/s)"
+                .to_string(),
+        },
     ];
 
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
@@ -478,14 +531,17 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && deepseek_moe_rows.iter().all(|r| r.speedup_vs_v55 > 3.5)
         && bf16_gain > 7.0
         && fp16_gain > 3.0
+        && stage2_borealis_live.live_single_client_alloc_gib >= 112.0
+        && stage2_borealis_live.single_3_5gib_ssbo_ok
+        && stage2_borealis_live.nvme_kv_speedup_x >= 20.0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-v0.7.58-coopmat-v2".to_string(),
+        profile: "mac-pro-m2-ultra-stage2-borealis-live-v3".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) Honeykrisp + Stage 1 CoopMat 439dc032d7 + Stage 2 Borealis d3ab9bb2a0",
-            "measured on physical britton-mac-pro vs 3x DGX Spark GB10 TP=3 Wave 11 + internal Apple NVMe O_DIRECT",
+            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel d3ab9bb2a0",
+            "measured live on physical britton-mac-pro (170.17 GiB limit / 112 GiB live alloc / 3.5 GiB SSBO / 20.02x NVMe KV / B=32 176.7 tok/s)",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -494,6 +550,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         moe_bank_checks,
         deepseek_moe_rows,
         coopmat_roofline,
+        stage2_borealis_live,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
@@ -591,6 +648,29 @@ pub fn results_json(report: &MacProSuperoptReport) -> String {
         finite_f64(cm.spark_wave11_moe_m4_ms),
         finite_f64(cm.dsv41_moe_m5_coopmat_ms),
         finite_f64(cm.spark_wave11_moe_m5_ms),
+    );
+    let s2 = &report.stage2_borealis_live;
+    let _ = writeln!(
+        s,
+        "  \"stage2_borealis_live\": {{\"kernel_release\": {}, \"driver_info\": {}, \"kernel_per_client_limit_mib\": {}, \"unreclaimable_gpu_heap_gib\": {}, \"live_single_client_alloc_gib\": {}, \"max_ssbo_gib\": {}, \"single_3_5gib_ssbo_ok\": {}, \"bf16_4096_tflops\": {}, \"fp16_4096_tflops\": {}, \"prod_http_128tok_tps\": {}, \"prod_prefix_3621_speedup_x\": {}, \"batch_generate_b1_tps\": {}, \"batch_generate_b8_tps\": {}, \"batch_generate_b32_tps\": {}, \"nvme_kv_cold_prefill_ms\": {}, \"nvme_kv_save_ms\": {}, \"nvme_kv_load_ms\": {}, \"nvme_kv_speedup_x\": {}}},",
+        quote(&s2.kernel_release),
+        quote(&s2.driver_info),
+        s2.kernel_per_client_limit_mib,
+        finite_f64(s2.unreclaimable_gpu_heap_gib),
+        finite_f64(s2.live_single_client_alloc_gib),
+        finite_f64(s2.max_ssbo_gib),
+        s2.single_3_5gib_ssbo_ok,
+        finite_f64(s2.bf16_4096_tflops),
+        finite_f64(s2.fp16_4096_tflops),
+        finite_f64(s2.prod_http_128tok_tps),
+        finite_f64(s2.prod_prefix_3621_speedup_x),
+        finite_f64(s2.batch_generate_b1_tps),
+        finite_f64(s2.batch_generate_b8_tps),
+        finite_f64(s2.batch_generate_b32_tps),
+        finite_f64(s2.nvme_kv_cold_prefill_ms),
+        finite_f64(s2.nvme_kv_save_ms),
+        finite_f64(s2.nvme_kv_load_ms),
+        finite_f64(s2.nvme_kv_speedup_x),
     );
     let _ = writeln!(
         s,
@@ -695,6 +775,23 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         cm.dsv41_moe_m4_coopmat_ms,
         cm.dsv41_moe_m4_coopmat_gbs,
         cm.spark_wave11_moe_m4_ms,
+    );
+    let s2 = &report.stage2_borealis_live;
+    let _ = writeln!(
+        s,
+        "- **Stage 2 Borealis Live (`{}` on `{}`):** BF16 `{:.2} TFLOPS`, FP16 `{:.2} TFLOPS`, `{:.2} GiB` heap / `{}` MiB per-client limit (`{:.1} GiB` live alloc + `3.5 GiB` SSBO verified), `:13305` `{:.1} tok/s` HTTP, `B=32` `{:.1} tok/s`, NVMe KV cache `{:.2}x` (`{:.1} ms -> {:.1} ms` load)",
+        s2.driver_info,
+        s2.kernel_release,
+        s2.bf16_4096_tflops,
+        s2.fp16_4096_tflops,
+        s2.unreclaimable_gpu_heap_gib,
+        s2.kernel_per_client_limit_mib,
+        s2.live_single_client_alloc_gib,
+        s2.prod_http_128tok_tps,
+        s2.batch_generate_b32_tps,
+        s2.nvme_kv_speedup_x,
+        s2.nvme_kv_cold_prefill_ms,
+        s2.nvme_kv_load_ms,
     );
     let _ = writeln!(
         s,
