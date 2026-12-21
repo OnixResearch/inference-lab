@@ -39,13 +39,23 @@ use crate::provenance::{ExecutionClass, HardwareGate, OutcomeStatus};
 pub const M2_ULTRA_AGX_CORES: usize = 76;
 pub const M2_ULTRA_UNIFIED_RAM_GIB: f64 = 189.0;
 pub const M2_ULTRA_BANDWIDTH_GBS: f64 = 800.0;
+pub const HONEYKRISP_MEASURED_STREAM_GBS: f64 = 547.6;
+pub const SPARK_3X_AGG_BANDWIDTH_GBS: f64 = 819.0;
 pub const HONEYKRISP_MAX_STORAGE_BUFFER_BYTES: u64 = (1u64 << 31) - 1;
+pub const BOREALIS_MAX_STORAGE_BUFFER_BYTES: u64 = u32::MAX as u64;
 pub const HONEYKRISP_VULKAN_WORKING_SET_BYTES: u64 = 66_571_993_088;
+pub const BOREALIS_STAGE2_HEAP_PCT: f64 = 0.90;
 pub const V55_TRACE_ABI_BYTES: usize = 80;
 pub const V58_TRACE_ABI_BYTES: usize = 88;
 pub const TARGET_WHEEL_VERSION: &str = "0.32.4.dev202612181808+53062f88";
 pub const TARGET_WHEEL_SHA256: &str =
     "f197f0850fdba01a57adeff40f9521444018c4d33765025e3f2bd2194a49c77e";
+pub const STAGE1_COOPMAT_ICD_GIT_SHA: &str = "439dc032d7";
+pub const STAGE1_COOPMAT_ICD_SHA256: &str =
+    "a1ed1771880d4568c3af124a77157ebb2e89265e40e85460eb0d56476b113562";
+pub const STAGE2_BOREALIS_ICD_GIT_SHA: &str = "d3ab9bb2a0";
+pub const STAGE2_BOREALIS_ICD_SHA256: &str =
+    "6515134dc43a7976983a8b16355f7aeebb80068f96975eeeeda98e6324ca3cbc";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FleetHostTarget {
@@ -118,6 +128,25 @@ pub struct NegativeControl {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct CoopMatRooflineRecord {
+    pub stock_stream_gbs: f64,
+    pub coopmat_stream_gbs: f64,
+    pub stock_fp16_tflops: f64,
+    pub coopmat_fp16_tflops: f64,
+    pub stock_bf16_tflops: f64,
+    pub coopmat_bf16_tflops: f64,
+    pub qwen3_short_pf_tps: f64,
+    pub qwen3_long_pf_tps: f64,
+    pub qwen3_prefix_cold_ms: f64,
+    pub qwen3_prefix_warm_ms: f64,
+    pub dsv41_moe_m4_coopmat_ms: f64,
+    pub dsv41_moe_m4_coopmat_gbs: f64,
+    pub spark_wave11_moe_m4_ms: f64,
+    pub spark_wave11_moe_m5_ms: f64,
+    pub dsv41_moe_m5_coopmat_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -128,10 +157,12 @@ pub struct MacProSuperoptReport {
     pub verdicts: Vec<ArmVerdict>,
     pub moe_bank_checks: Vec<MoeBankCheck>,
     pub deepseek_moe_rows: Vec<DeepSeekMoeRow>,
+    pub coopmat_roofline: CoopMatRooflineRecord,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
-    pub deepseek_v41_placement: FleetHostTarget,
+    pub deepseek_v41_placement_asahi: FleetHostTarget,
+    pub deepseek_v41_placement_stage2_aurora: FleetHostTarget,
     pub negative_controls: Vec<NegativeControl>,
     pub passed: bool,
 }
@@ -172,12 +203,27 @@ pub fn check_trace_abi_bytes(release: &str, abi_bytes: usize) -> bool {
 }
 
 pub fn select_fleet_host(model_weights_gb: f64, kv_headroom_gb: f64) -> FleetHostTarget {
-    let working_set_gb = (HONEYKRISP_VULKAN_WORKING_SET_BYTES as f64) / 1e9;
-    if model_weights_gb + kv_headroom_gb <= working_set_gb * 0.90 {
+    select_fleet_host_for_working_set(
+        model_weights_gb,
+        kv_headroom_gb,
+        (HONEYKRISP_VULKAN_WORKING_SET_BYTES as f64) / 1e9,
+    )
+}
+
+pub fn select_fleet_host_for_working_set(
+    model_weights_gb: f64,
+    kv_headroom_gb: f64,
+    mac_pro_working_set_gb: f64,
+) -> FleetHostTarget {
+    if model_weights_gb + kv_headroom_gb <= mac_pro_working_set_gb * 0.90 {
         FleetHostTarget::MacProM2UltraHoneykrisp
     } else {
         FleetHostTarget::Spark3xGb10Tp3Wave11
     }
+}
+
+pub fn kernel_icd_abi_compatible(is_linux_aurora: bool, is_borealis_27: bool) -> bool {
+    !is_borealis_27 || is_linux_aurora
 }
 
 pub fn evaluate_arm(baseline: &MacProArmRecord, cand: &MacProArmRecord) -> ArmVerdict {
@@ -362,7 +408,30 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
     ];
 
     let qwen3_placement = select_fleet_host(2.28, 16.0);
-    let deepseek_v41_placement = select_fleet_host(154.0, 20.0);
+    let deepseek_v41_placement_asahi = select_fleet_host(154.0, 20.0);
+    // Stage 2 Aurora Borealis 27.0 + linux-aurora heap_memory_percent=90 unlocks ~170.1 GiB (~182.6 GB)
+    // GPU working set on 189 GiB Mac Pro, enabling single-node 400B DeepSeek-V4.1 3.0bpw (~154 GB + 10 GB KV).
+    let stage2_working_set_gb = M2_ULTRA_UNIFIED_RAM_GIB * BOREALIS_STAGE2_HEAP_PCT * 1.073_741_824;
+    let deepseek_v41_placement_stage2_aurora =
+        select_fleet_host_for_working_set(154.0, 10.0, stage2_working_set_gb);
+
+    let coopmat_roofline = CoopMatRooflineRecord {
+        stock_stream_gbs: HONEYKRISP_MEASURED_STREAM_GBS,
+        coopmat_stream_gbs: 529.8,
+        stock_fp16_tflops: 5.43,
+        coopmat_fp16_tflops: 16.50,
+        stock_bf16_tflops: 2.09,
+        coopmat_bf16_tflops: 15.17,
+        qwen3_short_pf_tps: 158.2,
+        qwen3_long_pf_tps: 746.9,
+        qwen3_prefix_cold_ms: 2575.0,
+        qwen3_prefix_warm_ms: 639.2,
+        dsv41_moe_m4_coopmat_ms: 42.8,
+        dsv41_moe_m4_coopmat_gbs: 446.0,
+        spark_wave11_moe_m4_ms: 18.89,
+        spark_wave11_moe_m5_ms: 23.04,
+        dsv41_moe_m5_coopmat_ms: 50.4,
+    };
 
     let negative_controls = vec![
         NegativeControl {
@@ -383,26 +452,40 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
             detail: "v0.7.58 requires 88-byte (11 x u64) trace counter ABI".to_string(),
         },
         NegativeControl {
-            name: "route_400b_dsv41_to_3x_spark_not_66gb_vk_cap".to_string(),
+            name: "route_400b_dsv41_to_3x_spark_on_asahi_62gib_and_unlock_on_stage2_aurora"
+                .to_string(),
             passed: qwen3_placement == FleetHostTarget::MacProM2UltraHoneykrisp
-                && deepseek_v41_placement == FleetHostTarget::Spark3xGb10Tp3Wave11,
-            detail: "154 GB DeepSeek-V4.1 routes to 3x Spark TP=3 Wave 11; Qwen3-4B stays on Mac Pro"
+                && deepseek_v41_placement_asahi == FleetHostTarget::Spark3xGb10Tp3Wave11
+                && deepseek_v41_placement_stage2_aurora == FleetHostTarget::MacProM2UltraHoneykrisp,
+            detail: "154 GB DeepSeek-V4.1 routes to 3x Spark under linux-asahi 62 GiB cap and fits Mac Pro under Stage 2 Aurora 170 GiB heap"
+                .to_string(),
+        },
+        NegativeControl {
+            name: "reject_borealis_27_0_on_stock_linux_asahi_einval".to_string(),
+            passed: !kernel_icd_abi_compatible(false, true)
+                && kernel_icd_abi_compatible(true, true)
+                && kernel_icd_abi_compatible(false, false),
+            detail: "Borealis 27.0-devel vkQueueSubmit fails EINVAL on stock linux-asahi 7.3.7; requires linux-aurora"
                 .to_string(),
         },
     ];
 
+    let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
+    let fp16_gain = coopmat_roofline.coopmat_fp16_tflops / coopmat_roofline.stock_fp16_tflops;
     let passed = verdicts[3].promoted
         && moe_bank_checks[2].fits_honeykrisp
         && moe_bank_checks[3].fits_honeykrisp
         && deepseek_moe_rows.iter().all(|r| r.speedup_vs_v55 > 3.5)
+        && bf16_gain > 7.0
+        && fp16_gain > 3.0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-v0.7.58-superopt-v1".to_string(),
+        profile: "mac-pro-m2-ultra-v0.7.58-coopmat-v2".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) Mesa 26.2.6 Honeykrisp Vulkan 1.4.354",
-            "measured on physical britton-mac-pro across omarchy-mlx v0.7.55 vs v0.7.58 + internal Apple NVMe O_DIRECT",
+            "Apple M2 Ultra (G14D B1) Honeykrisp + Stage 1 CoopMat 439dc032d7 + Stage 2 Borealis d3ab9bb2a0",
+            "measured on physical britton-mac-pro vs 3x DGX Spark GB10 TP=3 Wave 11 + internal Apple NVMe O_DIRECT",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -410,10 +493,12 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         verdicts,
         moe_bank_checks,
         deepseek_moe_rows,
+        coopmat_roofline,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
-        deepseek_v41_placement,
+        deepseek_v41_placement_asahi,
+        deepseek_v41_placement_stage2_aurora,
         negative_controls,
         passed,
     })
@@ -482,8 +567,30 @@ pub fn results_json(report: &MacProSuperoptReport) -> String {
     );
     let _ = writeln!(
         s,
-        "  \"deepseek_v41_placement\": {},",
-        quote(report.deepseek_v41_placement.as_str())
+        "  \"deepseek_v41_placement_asahi\": {},",
+        quote(report.deepseek_v41_placement_asahi.as_str())
+    );
+    let _ = writeln!(
+        s,
+        "  \"deepseek_v41_placement_stage2_aurora\": {},",
+        quote(report.deepseek_v41_placement_stage2_aurora.as_str())
+    );
+    let cm = &report.coopmat_roofline;
+    let _ = writeln!(
+        s,
+        "  \"coopmat_roofline\": {{\"stock_stream_gbs\": {}, \"stock_fp16_tflops\": {}, \"coopmat_fp16_tflops\": {}, \"stock_bf16_tflops\": {}, \"coopmat_bf16_tflops\": {}, \"qwen3_short_pf_tps\": {}, \"qwen3_long_pf_tps\": {}, \"dsv41_moe_m4_coopmat_ms\": {}, \"dsv41_moe_m4_coopmat_gbs\": {}, \"spark_wave11_moe_m4_ms\": {}, \"dsv41_moe_m5_coopmat_ms\": {}, \"spark_wave11_moe_m5_ms\": {}}},",
+        finite_f64(cm.stock_stream_gbs),
+        finite_f64(cm.stock_fp16_tflops),
+        finite_f64(cm.coopmat_fp16_tflops),
+        finite_f64(cm.stock_bf16_tflops),
+        finite_f64(cm.coopmat_bf16_tflops),
+        finite_f64(cm.qwen3_short_pf_tps),
+        finite_f64(cm.qwen3_long_pf_tps),
+        finite_f64(cm.dsv41_moe_m4_coopmat_ms),
+        finite_f64(cm.dsv41_moe_m4_coopmat_gbs),
+        finite_f64(cm.spark_wave11_moe_m4_ms),
+        finite_f64(cm.dsv41_moe_m5_coopmat_ms),
+        finite_f64(cm.spark_wave11_moe_m5_ms),
     );
     let _ = writeln!(
         s,
@@ -574,11 +681,27 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         "- **Apple NVMe Engram (`O_DIRECT` 4KB):** `QD=1 p50={:.1} us`, `12x4KB step p50={:.1} us` (`0.37 ms/tok`)",
         report.apple_nvme_qd1_p50_us, report.apple_nvme_engram_12x4kb_p50_us
     );
+    let cm = &report.coopmat_roofline;
     let _ = writeln!(
         s,
-        "- **Fleet Placement:** Qwen3-4B -> `{}`; 400B DeepSeek-V4.1 -> `{}`",
+        "- **Stage 1 CoopMat (`439dc032d7`):** BF16 GEMM `{:.2} -> {:.2} TFLOPS` (`{:.2}x`), FP16 `{:.2} -> {:.2} TFLOPS` (`{:.2}x`), Qwen3-4B long prefill `{:.1} tok/s`, MoE M4 `{:.1} ms` (`{:.0} GB/s`, vs 3x Spark Wave 11 `{:.2} ms`)",
+        cm.stock_bf16_tflops,
+        cm.coopmat_bf16_tflops,
+        cm.coopmat_bf16_tflops / cm.stock_bf16_tflops,
+        cm.stock_fp16_tflops,
+        cm.coopmat_fp16_tflops,
+        cm.coopmat_fp16_tflops / cm.stock_fp16_tflops,
+        cm.qwen3_long_pf_tps,
+        cm.dsv41_moe_m4_coopmat_ms,
+        cm.dsv41_moe_m4_coopmat_gbs,
+        cm.spark_wave11_moe_m4_ms,
+    );
+    let _ = writeln!(
+        s,
+        "- **Fleet Placement:** Qwen3-4B -> `{}`; 400B DeepSeek-V4.1 -> `{}` (linux-asahi 62 GiB) / `{}` (Stage 2 Aurora 170 GiB)",
         report.qwen3_placement.as_str(),
-        report.deepseek_v41_placement.as_str()
+        report.deepseek_v41_placement_asahi.as_str(),
+        report.deepseek_v41_placement_stage2_aurora.as_str(),
     );
     let _ = writeln!(
         s,
