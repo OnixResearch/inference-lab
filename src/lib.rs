@@ -64,6 +64,7 @@ pub mod ling_fp8kv_alloc_cap;
 pub mod link_sparse_attention;
 pub mod linquant_recurrent;
 pub mod loop_kv_compression;
+pub mod mac_pro_m2_ultra_superopt;
 pub mod macaq_r;
 pub mod maya_ik2_serve;
 pub mod mimo_hysparse2_kv;

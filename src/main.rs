@@ -18,7 +18,8 @@ use inference_lab::{
     inkling_mini_serve, inkling_residuals, intervention_replay, k2_uno_mova, kernel_opt,
     knowledgator_sys1_extract, kv_compression, kv_routing, latent_feedback, latent_soft_codec,
     learned_compiler, lfm3_d1_decision, lifecycle, ling_fp8kv_alloc_cap, link_sparse_attention,
-    linquant_recurrent, loop_kv_compression, macaq_r, maya_ik2_serve, mimo_hysparse2_kv,
+    linquant_recurrent, loop_kv_compression, mac_pro_m2_ultra_superopt, macaq_r, maya_ik2_serve,
+    mimo_hysparse2_kv,
     mit_qda_quant, mla_comparison, modular_check_routing, moe_spec_roofline, mtp_decoder,
     native_recurrent_bench, nemotron_spark, nemotron_ssm_rsi, nvfp4_mxfp8, nvme_coalescing,
     parasite_feature_control, pdl_breakable_graphs, perseus_mpk_rdma, phoenix_nano, power,
@@ -109,6 +110,7 @@ Batch 6 commands (#47-#51, #53-#55, #57, #59, #61):
   exl3-moe-spec-guard     EXL3 MoE SM121a compact-grid SM saturation, SPEC_K concurrency Pareto & KV guard
   wave10-sm121-stack      Pass 8 Wave 10 SM121a stack (engram.wkv RowTP, DSpark MXFP4 MoE, NCCL CH4 RoCEv2)
   wave11-exl3-w13-guard   Pass 9 Wave 11 SM121a hybrid EXL3 w13 NW=2 occupancy & direct mHC crossover guard
+  mac-pro-m2-ultra-superopt Apple M2 Ultra Honeykrisp omarchy-mlx v0.7.58 superoptimization & fleet placement guard
   harness-lora-compare    Issue #49 Harness-specific LoRA vs base/prompt/harness & overlap contamination audit
   latent-feedback         Issue #50 Data-limited latent feedback vs matched-FLOP extra-epoch control
   simplehc-mhc            Issue #51 SimpleHC vs DeepSeek mHC (Sinkhorn-Knopp) overhead & loss beside #33
@@ -259,6 +261,7 @@ enum Command {
     Exl3MoeSpecGuard(PathBuf),
     Wave10Sm121Stack(PathBuf),
     Wave11Exl3W13Guard(PathBuf),
+    MacProM2UltraSuperopt(PathBuf),
     SparkKvCheckpoint(PathBuf),
     SparkCopyDrafter(PathBuf),
     HypertuneKvAdapters(PathBuf),
@@ -471,6 +474,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "exl3-moe-spec-guard" => Ok(Command::Exl3MoeSpecGuard(out)),
                 "wave10-sm121-stack" => Ok(Command::Wave10Sm121Stack(out)),
                 "wave11-exl3-w13-guard" => Ok(Command::Wave11Exl3W13Guard(out)),
+                "mac-pro-m2-ultra-superopt" => Ok(Command::MacProM2UltraSuperopt(out)),
                 "harness-lora-compare" => Ok(Command::HarnessLoraCompare(out)),
                 "latent-feedback" => Ok(Command::LatentFeedback(out)),
                 "simplehc-mhc" => Ok(Command::SimpleHcMhc(out)),
@@ -1221,6 +1225,14 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
+        Command::MacProM2UltraSuperopt(path) => {
+            let report = mac_pro_m2_ultra_superopt::run_default_harness()?;
+            let inputs = mac_pro_m2_ultra_superopt::inputs_json(&report);
+            let results = mac_pro_m2_ultra_superopt::results_json(&report);
+            let summary = mac_pro_m2_ultra_superopt::summary_markdown(&report);
+            publish(&path, &inputs, &results, &summary)?;
+            Ok(summary)
+        }
         Command::SparkKvCheckpoint(path) => {
             let report = spark_kv_checkpoint::run_default_harness()?;
             let inputs = spark_kv_checkpoint::inputs_json(&report);
@@ -1820,6 +1832,7 @@ mod tests {
             "exl3-moe-spec-guard",
             "wave10-sm121-stack",
             "wave11-exl3-w13-guard",
+            "mac-pro-m2-ultra-superopt",
             "harness-lora-compare",
             "latent-feedback",
             "simplehc-mhc",

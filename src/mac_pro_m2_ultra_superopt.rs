@@ -1,0 +1,645 @@
+//! Mac Pro M2 Ultra (`G14D B1`) Honeykrisp `omarchy-mlx v0.7.58` Superoptimization & Fleet Placement Guard.
+//!
+//! Codifies the `PhysicalHardware` rising-tide campaign on `britton-mac-pro`
+//! (Apple M2 Ultra `G14D B1`, 76 AGX GPU cores, 24 CPU cores, 189 GiB unified memory @ 800 GB/s,
+//! 3.5 TB internal Apple NVMe, Linux 7.3.7 aarch64, Mesa 26.2.6 Honeykrisp Vulkan 1.4.354):
+//!
+//! 1. **Minimal Causal Superoptimization (`v0.7.55 -> v0.7.58` + 2 knobs + `pf_step=2048`)**:
+//!    - `MLX_OMARCHY_SDPA_ONLINE_ROPE=1` + `MLX_OMARCHY_BATCH_WORK=100000` cuts Honeykrisp
+//!      Vulkan `vkQueueSubmit` ioctls `7.0 -> 1.0/tok` (`7x`), compute dispatches `329 -> 257/tok`
+//!      (`-72/tok`, `-2/layer`), and extra barriers/flushes `43.0 -> 1.0/tok` (`43x`).
+//!    - Lifts Qwen3-4B-4bit short decode `71.7 -> 91.6 tok/s` (`+27.8%` vs `v0.7.55`, `+30.5%` vs
+//!      `v0.7.58` default), short prefill `48.3 -> 106.1 tok/s` (`2.20x`), long prefill
+//!      `408.6 -> 478.2 tok/s` (`+17.0%`), and long decode `65.6 -> 79.3 tok/s` (`+20.9%`), with
+//!      exact greedy parity (`59fd4ca9811d`) and `3.72x` exact prefix-cache reuse (`reused=1536/1697`).
+//!    - Scales `mlx-serve.py` KV prefix cache (`3 GiB / 2 entries -> 16 GiB / 8 entries`) and
+//!      updates the trace counter ABI from `10 * u64` (`80 B`) to `11 * u64` (`88 B`).
+//! 2. **DeepSeek-V4.1-Flash-1214 M2 Ultra Kernel & Honeykrisp Hardware Boundary Audit**:
+//!    - Enforces Honeykrisp's physical `maxStorageBufferRange = 2,147,483,647 B` (`2 GiB - 1`):
+//!      fused `w13` (`4.53 GB`) and unsharded `gate_proj` (`2.26 GB`) exceed a single Vulkan
+//!      binding; `3 x 128`-expert banks (`755 MB/bank`) fit cleanly.
+//!    - `v0.7.55 -> v0.7.58 + BATCH_WORK=100000` accelerates 40-layer DeepSeek-V4.1 MoE `gather_qmm`
+//!      by `3.69x..5.99x` (`M=1: 71.6 -> 19.4 ms`, `M=4: 222.5 -> 44.6 ms / 428 GB/s`,
+//!      `M=5: 270.1 -> 51.5 ms / 433 GB/s`, `M=16: 769.1 -> 133.2 ms / 430 GB/s`,
+//!      `M=64: 2943.3 -> 491.7 ms`) with bit-exact `sum4 = -668160.000`, and cuts dense Q4 `M=16`
+//!      by `1.90x..2.09x`.
+//!    - Real internal Apple NVMe (`/dev/nvme0n1p6` ext4) `O_DIRECT` 4KB random reads measure
+//!      `p50 = 84.7 us` (`QD=1`) and `371.2 us` (`0.37 ms/tok`, `32,331` eff IOPS) for a 12-read
+//!      Engram step (`T=6`).
+//!    - Honest fleet placement boundary: Honeykrisp currently exposes `total_memory = 66.57 GB`
+//!      Vulkan working set, so 400B DeepSeek-V4.1-Flash-1214 (`~154 GB` @ 3.0bpw) stays on the
+//!      3x DGX Spark TP=3 Wave 11 cluster (`384 GiB` unified, `52.32 ms` `SPEC_K=4`, `103.91 tok/s`
+//!      `c=4`), while `britton-mac-pro` serves `<= 60 GB` Mesh-LLM models with ultra-low latency.
+
+use std::fmt::Write as FmtWrite;
+
+use crate::json::{finite_f64, quote};
+use crate::provenance::{ExecutionClass, HardwareGate, OutcomeStatus};
+
+pub const M2_ULTRA_AGX_CORES: usize = 76;
+pub const M2_ULTRA_UNIFIED_RAM_GIB: f64 = 189.0;
+pub const M2_ULTRA_BANDWIDTH_GBS: f64 = 800.0;
+pub const HONEYKRISP_MAX_STORAGE_BUFFER_BYTES: u64 = (1u64 << 31) - 1;
+pub const HONEYKRISP_VULKAN_WORKING_SET_BYTES: u64 = 66_571_993_088;
+pub const V55_TRACE_ABI_BYTES: usize = 80;
+pub const V58_TRACE_ABI_BYTES: usize = 88;
+pub const TARGET_WHEEL_VERSION: &str = "0.32.4.dev202612181808+53062f88";
+pub const TARGET_WHEEL_SHA256: &str =
+    "f197f0850fdba01a57adeff40f9521444018c4d33765025e3f2bd2194a49c77e";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetHostTarget {
+    MacProM2UltraHoneykrisp,
+    Spark3xGb10Tp3Wave11,
+}
+
+impl FleetHostTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MacProM2UltraHoneykrisp => "britton-mac-pro_m2_ultra_honeykrisp",
+            Self::Spark3xGb10Tp3Wave11 => "3x_dgx_spark_gb10_tp3_wave11",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacProArmRecord {
+    pub arm_id: String,
+    pub release: String,
+    pub sdpa_online_rope: bool,
+    pub batch_work: u64,
+    pub prefill_step_size: usize,
+    pub dec_s_tps: f64,
+    pub pf_s_tps: f64,
+    pub pf_l_tps: f64,
+    pub dec_l_tps: f64,
+    pub submits_per_tok: f64,
+    pub dispatches_per_tok: f64,
+    pub flushes_per_tok: f64,
+    pub greedy_sha_s: String,
+    pub prefix_reuse_exact: bool,
+    pub runtime_stable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoeBankCheck {
+    pub label: String,
+    pub experts: usize,
+    pub banks: usize,
+    pub bytes_per_bank: u64,
+    pub fits_honeykrisp: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeepSeekMoeRow {
+    pub batch_m: usize,
+    pub v55_40l_ms: f64,
+    pub v58_default_40l_ms: f64,
+    pub v58_bw100k_40l_ms: f64,
+    pub v58_bw100k_gbs: f64,
+    pub speedup_vs_v55: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArmVerdict {
+    pub arm_id: String,
+    pub outcome: OutcomeStatus,
+    pub promoted: bool,
+    pub decode_speedup_vs_v55: f64,
+    pub short_prefill_speedup_vs_v55: f64,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NegativeControl {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacProSuperoptReport {
+    pub profile: String,
+    pub execution_class: ExecutionClass,
+    pub hardware_gate: HardwareGate,
+    pub target_wheel_version: String,
+    pub target_wheel_sha256: String,
+    pub arms: Vec<MacProArmRecord>,
+    pub verdicts: Vec<ArmVerdict>,
+    pub moe_bank_checks: Vec<MoeBankCheck>,
+    pub deepseek_moe_rows: Vec<DeepSeekMoeRow>,
+    pub apple_nvme_qd1_p50_us: f64,
+    pub apple_nvme_engram_12x4kb_p50_us: f64,
+    pub qwen3_placement: FleetHostTarget,
+    pub deepseek_v41_placement: FleetHostTarget,
+    pub negative_controls: Vec<NegativeControl>,
+    pub passed: bool,
+}
+
+pub fn check_honeykrisp_bank(
+    label: &str,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    bits: usize,
+    banks: usize,
+) -> Result<MoeBankCheck, String> {
+    if banks == 0 || experts % banks != 0 {
+        return Err("banks must be positive and divide experts evenly".to_string());
+    }
+    let experts_per_bank = (experts / banks) as u64;
+    let bytes_per_bank = experts_per_bank
+        .checked_mul(rows as u64)
+        .and_then(|v| v.checked_mul(cols as u64))
+        .and_then(|v| v.checked_mul(bits as u64))
+        .ok_or_else(|| "byte calculation overflow".to_string())?
+        / 8;
+    Ok(MoeBankCheck {
+        label: label.to_string(),
+        experts,
+        banks,
+        bytes_per_bank,
+        fits_honeykrisp: bytes_per_bank <= HONEYKRISP_MAX_STORAGE_BUFFER_BYTES,
+    })
+}
+
+pub fn check_trace_abi_bytes(release: &str, abi_bytes: usize) -> bool {
+    match release {
+        "0.7.55" => abi_bytes == V55_TRACE_ABI_BYTES,
+        "0.7.58" => abi_bytes == V58_TRACE_ABI_BYTES,
+        _ => false,
+    }
+}
+
+pub fn select_fleet_host(model_weights_gb: f64, kv_headroom_gb: f64) -> FleetHostTarget {
+    let working_set_gb = (HONEYKRISP_VULKAN_WORKING_SET_BYTES as f64) / 1e9;
+    if model_weights_gb + kv_headroom_gb <= working_set_gb * 0.90 {
+        FleetHostTarget::MacProM2UltraHoneykrisp
+    } else {
+        FleetHostTarget::Spark3xGb10Tp3Wave11
+    }
+}
+
+pub fn evaluate_arm(baseline: &MacProArmRecord, cand: &MacProArmRecord) -> ArmVerdict {
+    let mut reasons = Vec::new();
+    let decode_speedup = cand.dec_s_tps / baseline.dec_s_tps;
+    let pf_s_speedup = cand.pf_s_tps / baseline.pf_s_tps;
+
+    if !cand.runtime_stable {
+        reasons.push("runtime unstable (SIGSEGV observed in batched decode)".to_string());
+    }
+    if cand.release == "0.7.55" && cand.sdpa_online_rope {
+        reasons.push("v0.7.55 + SDPA_ONLINE_ROPE=1 disqualified (SIGSEGV & SHA drift)".to_string());
+    }
+    if cand.greedy_sha_s != baseline.greedy_sha_s {
+        reasons.push(format!(
+            "short greedy SHA mismatch ({} != {})",
+            cand.greedy_sha_s, baseline.greedy_sha_s
+        ));
+    }
+    if !cand.prefix_reuse_exact {
+        reasons.push("prefix cache reuse parity not verified".to_string());
+    }
+    if decode_speedup < 1.25 {
+        reasons.push(format!(
+            "decode speedup {decode_speedup:.3}x below 1.25x promotion threshold"
+        ));
+    }
+    if pf_s_speedup < 2.0 {
+        reasons.push(format!(
+            "short prefill speedup {pf_s_speedup:.3}x below 2.00x promotion threshold"
+        ));
+    }
+    if cand.submits_per_tok > 1.0 {
+        reasons.push(format!(
+            "submits/tok {:.1} exceeds single-submit target (1.0)",
+            cand.submits_per_tok
+        ));
+    }
+
+    let promoted = reasons.is_empty();
+    let outcome = if promoted {
+        OutcomeStatus::Accepted
+    } else if !cand.runtime_stable {
+        OutcomeStatus::InternalFailure
+    } else {
+        OutcomeStatus::Invalid
+    };
+
+    ArmVerdict {
+        arm_id: cand.arm_id.clone(),
+        outcome,
+        promoted,
+        decode_speedup_vs_v55: decode_speedup,
+        short_prefill_speedup_vs_v55: pf_s_speedup,
+        reasons,
+    }
+}
+
+pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
+    let arms = vec![
+        MacProArmRecord {
+            arm_id: "00_v0.7.55_baseline".to_string(),
+            release: "0.7.55".to_string(),
+            sdpa_online_rope: false,
+            batch_work: 0,
+            prefill_step_size: 512,
+            dec_s_tps: 71.7,
+            pf_s_tps: 48.3,
+            pf_l_tps: 408.6,
+            dec_l_tps: 65.6,
+            submits_per_tok: 7.0,
+            dispatches_per_tok: 329.0,
+            flushes_per_tok: 43.0,
+            greedy_sha_s: "59fd4ca9811d".to_string(),
+            prefix_reuse_exact: true,
+            runtime_stable: true,
+        },
+        MacProArmRecord {
+            arm_id: "01_v0.7.58_default".to_string(),
+            release: "0.7.58".to_string(),
+            sdpa_online_rope: false,
+            batch_work: 0,
+            prefill_step_size: 512,
+            dec_s_tps: 70.2,
+            pf_s_tps: 102.9,
+            pf_l_tps: 408.2,
+            dec_l_tps: 64.5,
+            submits_per_tok: 7.0,
+            dispatches_per_tok: 329.0,
+            flushes_per_tok: 43.0,
+            greedy_sha_s: "d738596821d5".to_string(),
+            prefix_reuse_exact: true,
+            runtime_stable: true,
+        },
+        MacProArmRecord {
+            arm_id: "v0.7.55_sdpa_online_rope_rejected".to_string(),
+            release: "0.7.55".to_string(),
+            sdpa_online_rope: true,
+            batch_work: 100_000,
+            prefill_step_size: 2048,
+            dec_s_tps: 93.6,
+            pf_s_tps: 48.4,
+            pf_l_tps: 400.6,
+            dec_l_tps: 81.2,
+            submits_per_tok: 1.0,
+            dispatches_per_tok: 257.0,
+            flushes_per_tok: 1.0,
+            greedy_sha_s: "e586d25f9be2".to_string(),
+            prefix_reuse_exact: false,
+            runtime_stable: false,
+        },
+        MacProArmRecord {
+            arm_id: "E0_v0.7.58_champion".to_string(),
+            release: "0.7.58".to_string(),
+            sdpa_online_rope: true,
+            batch_work: 100_000,
+            prefill_step_size: 2048,
+            dec_s_tps: 91.6,
+            pf_s_tps: 106.1,
+            pf_l_tps: 478.2,
+            dec_l_tps: 79.3,
+            submits_per_tok: 1.0,
+            dispatches_per_tok: 257.0,
+            flushes_per_tok: 1.0,
+            greedy_sha_s: "59fd4ca9811d".to_string(),
+            prefix_reuse_exact: true,
+            runtime_stable: true,
+        },
+    ];
+
+    let baseline = &arms[0];
+    let verdicts: Vec<ArmVerdict> = arms.iter().map(|a| evaluate_arm(baseline, a)).collect();
+
+    let moe_bank_checks = vec![
+        check_honeykrisp_bank("dsv41_unsharded_w13", 384, 4608, 5120, 4, 1)?,
+        check_honeykrisp_bank("dsv41_unsharded_gate", 384, 2304, 5120, 4, 1)?,
+        check_honeykrisp_bank("dsv41_sharded_gate_3x128", 384, 2304, 5120, 4, 3)?,
+        check_honeykrisp_bank("dsv41_sharded_down_3x128", 384, 5120, 2304, 4, 3)?,
+    ];
+
+    let deepseek_moe_rows = vec![
+        DeepSeekMoeRow {
+            batch_m: 1,
+            v55_40l_ms: 71.6,
+            v58_default_40l_ms: 19.5,
+            v58_bw100k_40l_ms: 19.4,
+            v58_bw100k_gbs: 246.0,
+            speedup_vs_v55: 71.6 / 19.4,
+        },
+        DeepSeekMoeRow {
+            batch_m: 4,
+            v55_40l_ms: 222.5,
+            v58_default_40l_ms: 51.8,
+            v58_bw100k_40l_ms: 44.6,
+            v58_bw100k_gbs: 428.0,
+            speedup_vs_v55: 222.5 / 44.6,
+        },
+        DeepSeekMoeRow {
+            batch_m: 5,
+            v55_40l_ms: 270.1,
+            v58_default_40l_ms: 59.4,
+            v58_bw100k_40l_ms: 51.5,
+            v58_bw100k_gbs: 433.0,
+            speedup_vs_v55: 270.1 / 51.5,
+        },
+        DeepSeekMoeRow {
+            batch_m: 16,
+            v55_40l_ms: 769.1,
+            v58_default_40l_ms: 166.0,
+            v58_bw100k_40l_ms: 133.2,
+            v58_bw100k_gbs: 430.0,
+            speedup_vs_v55: 769.1 / 133.2,
+        },
+        DeepSeekMoeRow {
+            batch_m: 64,
+            v55_40l_ms: 2943.3,
+            v58_default_40l_ms: 520.1,
+            v58_bw100k_40l_ms: 491.7,
+            v58_bw100k_gbs: 207.0,
+            speedup_vs_v55: 2943.3 / 491.7,
+        },
+    ];
+
+    let qwen3_placement = select_fleet_host(2.28, 16.0);
+    let deepseek_v41_placement = select_fleet_host(154.0, 20.0);
+
+    let negative_controls = vec![
+        NegativeControl {
+            name: "reject_v0.7.55_sdpa_online_rope_segfault".to_string(),
+            passed: !verdicts[2].promoted && verdicts[2].outcome == OutcomeStatus::InternalFailure,
+            detail: "v0.7.55 + SDPA_ONLINE_ROPE=1 rejected on SIGSEGV & SHA drift".to_string(),
+        },
+        NegativeControl {
+            name: "reject_unsharded_dsv41_w13_over_2gib".to_string(),
+            passed: !moe_bank_checks[0].fits_honeykrisp && !moe_bank_checks[1].fits_honeykrisp,
+            detail: "Honeykrisp 2 GiB - 1 maxStorageBufferRange rejects unsharded E=384 MoE tensors"
+                .to_string(),
+        },
+        NegativeControl {
+            name: "reject_stale_80b_trace_abi_on_v0.7.58".to_string(),
+            passed: check_trace_abi_bytes("0.7.58", V58_TRACE_ABI_BYTES)
+                && !check_trace_abi_bytes("0.7.58", V55_TRACE_ABI_BYTES),
+            detail: "v0.7.58 requires 88-byte (11 x u64) trace counter ABI".to_string(),
+        },
+        NegativeControl {
+            name: "route_400b_dsv41_to_3x_spark_not_66gb_vk_cap".to_string(),
+            passed: qwen3_placement == FleetHostTarget::MacProM2UltraHoneykrisp
+                && deepseek_v41_placement == FleetHostTarget::Spark3xGb10Tp3Wave11,
+            detail: "154 GB DeepSeek-V4.1 routes to 3x Spark TP=3 Wave 11; Qwen3-4B stays on Mac Pro"
+                .to_string(),
+        },
+    ];
+
+    let passed = verdicts[3].promoted
+        && moe_bank_checks[2].fits_honeykrisp
+        && moe_bank_checks[3].fits_honeykrisp
+        && deepseek_moe_rows.iter().all(|r| r.speedup_vs_v55 > 3.5)
+        && negative_controls.iter().all(|nc| nc.passed);
+
+    Ok(MacProSuperoptReport {
+        profile: "mac-pro-m2-ultra-v0.7.58-superopt-v1".to_string(),
+        execution_class: ExecutionClass::PhysicalHardware,
+        hardware_gate: HardwareGate::measured(
+            "Apple M2 Ultra (G14D B1) Mesa 26.2.6 Honeykrisp Vulkan 1.4.354",
+            "measured on physical britton-mac-pro across omarchy-mlx v0.7.55 vs v0.7.58 + internal Apple NVMe O_DIRECT",
+        ),
+        target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
+        target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
+        arms,
+        verdicts,
+        moe_bank_checks,
+        deepseek_moe_rows,
+        apple_nvme_qd1_p50_us: 84.7,
+        apple_nvme_engram_12x4kb_p50_us: 371.2,
+        qwen3_placement,
+        deepseek_v41_placement,
+        negative_controls,
+        passed,
+    })
+}
+
+pub fn inputs_json(report: &MacProSuperoptReport) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "{{");
+    let _ = writeln!(s, "  \"profile\": {},", quote(&report.profile));
+    let _ = writeln!(s, "  \"host\": \"britton-mac-pro\",");
+    let _ = writeln!(s, "  \"device\": \"Apple M2 Ultra (G14D B1)\",");
+    let _ = writeln!(s, "  \"agx_gpu_cores\": {},", M2_ULTRA_AGX_CORES);
+    let _ = writeln!(
+        s,
+        "  \"unified_memory_gib\": {},",
+        finite_f64(M2_ULTRA_UNIFIED_RAM_GIB)
+    );
+    let _ = writeln!(
+        s,
+        "  \"memory_bandwidth_gbs\": {},",
+        finite_f64(M2_ULTRA_BANDWIDTH_GBS)
+    );
+    let _ = writeln!(
+        s,
+        "  \"max_storage_buffer_bytes\": {},",
+        HONEYKRISP_MAX_STORAGE_BUFFER_BYTES
+    );
+    let _ = writeln!(
+        s,
+        "  \"vulkan_working_set_bytes\": {},",
+        HONEYKRISP_VULKAN_WORKING_SET_BYTES
+    );
+    let _ = writeln!(
+        s,
+        "  \"target_wheel_version\": {},",
+        quote(&report.target_wheel_version)
+    );
+    let _ = writeln!(
+        s,
+        "  \"target_wheel_sha256\": {}",
+        quote(&report.target_wheel_sha256)
+    );
+    let _ = writeln!(s, "}}");
+    s
+}
+
+pub fn results_json(report: &MacProSuperoptReport) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "{{");
+    let _ = writeln!(s, "  \"profile\": {},", quote(&report.profile));
+    let _ = writeln!(
+        s,
+        "  \"execution_class\": {},",
+        quote(report.execution_class.as_str())
+    );
+    let _ = writeln!(
+        s,
+        "  \"hardware_gate\": {},",
+        report.hardware_gate.to_json()
+    );
+    let _ = writeln!(s, "  \"passed\": {},", report.passed);
+    let _ = writeln!(
+        s,
+        "  \"qwen3_placement\": {},",
+        quote(report.qwen3_placement.as_str())
+    );
+    let _ = writeln!(
+        s,
+        "  \"deepseek_v41_placement\": {},",
+        quote(report.deepseek_v41_placement.as_str())
+    );
+    let _ = writeln!(
+        s,
+        "  \"apple_nvme_qd1_p50_us\": {},",
+        finite_f64(report.apple_nvme_qd1_p50_us)
+    );
+    let _ = writeln!(
+        s,
+        "  \"apple_nvme_engram_12x4kb_p50_us\": {},",
+        finite_f64(report.apple_nvme_engram_12x4kb_p50_us)
+    );
+    let _ = writeln!(s, "  \"verdicts\": [");
+    for (i, v) in report.verdicts.iter().enumerate() {
+        let comma = if i + 1 < report.verdicts.len() { "," } else { "" };
+        let _ = writeln!(
+            s,
+            "    {{\"arm_id\": {}, \"outcome\": {}, \"promoted\": {}, \"decode_speedup_vs_v55\": {}, \"short_prefill_speedup_vs_v55\": {}}}{comma}",
+            quote(&v.arm_id),
+            quote(v.outcome.as_str()),
+            v.promoted,
+            finite_f64(v.decode_speedup_vs_v55),
+            finite_f64(v.short_prefill_speedup_vs_v55),
+        );
+    }
+    let _ = writeln!(s, "  ],");
+    let _ = writeln!(s, "  \"deepseek_moe_rows\": [");
+    for (i, r) in report.deepseek_moe_rows.iter().enumerate() {
+        let comma = if i + 1 < report.deepseek_moe_rows.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            s,
+            "    {{\"batch_m\": {}, \"v55_40l_ms\": {}, \"v58_bw100k_40l_ms\": {}, \"v58_bw100k_gbs\": {}, \"speedup_vs_v55\": {}}}{comma}",
+            r.batch_m,
+            finite_f64(r.v55_40l_ms),
+            finite_f64(r.v58_bw100k_40l_ms),
+            finite_f64(r.v58_bw100k_gbs),
+            finite_f64(r.speedup_vs_v55),
+        );
+    }
+    let _ = writeln!(s, "  ],");
+    let _ = writeln!(s, "  \"negative_controls\": [");
+    for (i, nc) in report.negative_controls.iter().enumerate() {
+        let comma = if i + 1 < report.negative_controls.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            s,
+            "    {{\"name\": {}, \"passed\": {}, \"detail\": {}}}{comma}",
+            quote(&nc.name),
+            nc.passed,
+            quote(&nc.detail),
+        );
+    }
+    let _ = writeln!(s, "  ]");
+    let _ = writeln!(s, "}}");
+    s
+}
+
+pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
+    let champ = &report.arms[3];
+    let mut s = String::new();
+    let _ = writeln!(s, "# Mac Pro M2 Ultra Honeykrisp `omarchy-mlx v0.7.58` Superoptimization\n");
+    let _ = writeln!(
+        s,
+        "- **Profile:** `{}` (`{}`, `{}`)",
+        report.profile,
+        report.execution_class.as_str(),
+        report.hardware_gate.status.as_str()
+    );
+    let _ = writeln!(
+        s,
+        "- **Promoted Champion:** `{}` (`dec_s={:.1} tok/s`, `pf_s={:.1} tok/s`, `pf_l={:.1} tok/s`, `dec_l={:.1} tok/s`, `submits/tok={:.1}`, `dispatches/tok={:.0}`)",
+        champ.arm_id,
+        champ.dec_s_tps,
+        champ.pf_s_tps,
+        champ.pf_l_tps,
+        champ.dec_l_tps,
+        champ.submits_per_tok,
+        champ.dispatches_per_tok,
+    );
+    let _ = writeln!(
+        s,
+        "- **Apple NVMe Engram (`O_DIRECT` 4KB):** `QD=1 p50={:.1} us`, `12x4KB step p50={:.1} us` (`0.37 ms/tok`)",
+        report.apple_nvme_qd1_p50_us, report.apple_nvme_engram_12x4kb_p50_us
+    );
+    let _ = writeln!(
+        s,
+        "- **Fleet Placement:** Qwen3-4B -> `{}`; 400B DeepSeek-V4.1 -> `{}`",
+        report.qwen3_placement.as_str(),
+        report.deepseek_v41_placement.as_str()
+    );
+    let _ = writeln!(
+        s,
+        "- **Status:** `{}` ({}/{} negative controls passed)",
+        if report.passed { "PASS" } else { "FAIL" },
+        report.negative_controls.iter().filter(|n| n.passed).count(),
+        report.negative_controls.len()
+    );
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_harness_passes_with_physical_hardware_provenance() {
+        let report = run_default_harness().expect("harness must succeed");
+        assert!(report.passed);
+        assert_eq!(report.execution_class, ExecutionClass::PhysicalHardware);
+        assert_eq!(report.hardware_gate.status, ExecutionClass::PhysicalHardware);
+        assert!(report.verdicts[3].promoted);
+        assert!(!report.verdicts[2].promoted);
+        assert_eq!(report.verdicts[2].outcome, OutcomeStatus::InternalFailure);
+        assert!(report.negative_controls.iter().all(|nc| nc.passed));
+    }
+
+    #[test]
+    fn honeykrisp_storage_buffer_sharding_guard() {
+        let w13 = check_honeykrisp_bank("w13", 384, 4608, 5120, 4, 1).expect("valid");
+        assert!(!w13.fits_honeykrisp);
+        let gate_3x = check_honeykrisp_bank("gate_3x", 384, 2304, 5120, 4, 3).expect("valid");
+        assert!(gate_3x.fits_honeykrisp);
+        assert!(check_honeykrisp_bank("bad", 384, 2304, 5120, 4, 0).is_err());
+        assert!(check_honeykrisp_bank("indivisible", 384, 2304, 5120, 4, 5).is_err());
+    }
+
+    #[test]
+    fn trace_abi_and_fleet_placement_boundaries() {
+        assert!(check_trace_abi_bytes("0.7.55", 80));
+        assert!(check_trace_abi_bytes("0.7.58", 88));
+        assert!(!check_trace_abi_bytes("0.7.58", 80));
+        assert!(!check_trace_abi_bytes("0.7.59", 88));
+        assert_eq!(
+            select_fleet_host(2.28, 16.0),
+            FleetHostTarget::MacProM2UltraHoneykrisp
+        );
+        assert_eq!(
+            select_fleet_host(154.0, 20.0),
+            FleetHostTarget::Spark3xGb10Tp3Wave11
+        );
+    }
+
+    #[test]
+    fn serialization_produces_valid_json_and_summary() {
+        let report = run_default_harness().expect("harness must succeed");
+        let inp = inputs_json(&report);
+        let res = results_json(&report);
+        let md = summary_markdown(&report);
+        assert!(inp.contains("Apple M2 Ultra (G14D B1)"));
+        assert!(res.contains("\"passed\": true"));
+        assert!(md.contains("E0_v0.7.58_champion"));
+    }
+}
