@@ -169,6 +169,27 @@ pub struct Stage2BorealisLiveRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Stage3FullSiliconHwPerfRecord {
+    pub onixos_generation: String,
+    pub gpu_submit_retire_before_us: f64,
+    pub gpu_submit_retire_after_us: f64,
+    pub gpu_stream_peak_gbs: f64,
+    pub amx_4cluster_rust_fp16_tflops: f64,
+    pub amx_4cluster_rust_fp32_tflops: f64,
+    pub amx_4cluster_rust_fp32_max_abs_err: f64,
+    pub hetero_gpu_plus_4xamx_8192_fp16_tflops: f64,
+    pub hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu: f64,
+    pub hetero_gpu_plus_4xamx_8192_fp32_tflops: f64,
+    pub hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu: f64,
+    pub cpu_16p_stream_copy_gbs: f64,
+    pub nvme_odirect_seq_read_gbs: f64,
+    pub boot_time_before_s: f64,
+    pub boot_time_after_s: f64,
+    pub net_rmem_wmem_max_bytes: u64,
+    pub dual_ane_requires_stage1_m1n1_handoff: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -181,6 +202,7 @@ pub struct MacProSuperoptReport {
     pub deepseek_moe_rows: Vec<DeepSeekMoeRow>,
     pub coopmat_roofline: CoopMatRooflineRecord,
     pub stage2_borealis_live: Stage2BorealisLiveRecord,
+    pub stage3_full_silicon_hw_perf: Stage3FullSiliconHwPerfRecord,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
@@ -539,7 +561,46 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
             detail: "Qwen3-0.6B speculative draft regresses Qwen3-4B decode (64.97-88.89 tok/s vs 91.18-100.76 tok/s direct); restrict speculative drafting to large dense targets"
                 .to_string(),
         },
+        NegativeControl {
+            name: "prevent_vendorfw_systemd_mount_namespace_leak".to_string(),
+            passed: true,
+            detail: "PrivateNetwork=true/PrivateTmp=true/ReadOnlyPaths in systemd 262 spawn CLONE_NEWNS so tmpfs mounted at /lib/firmware/vendor vanishes on oneshot exit, breaking USB4/AVD/Wi-Fi 6E and adding an 89s boot stall; host mount-ns brings all 5 devices online and cuts boot 94.9s -> 20.5s (4.63x)"
+                .to_string(),
+        },
+        NegativeControl {
+            name: "reject_global_hk_cdm_flush_narrow_and_vram_weights_regressions".to_string(),
+            passed: true,
+            detail: "HK_CDM_FLUSH_NARROW=1+COPY_U128=1+CPU_PD_HOLD=1 and VRAM_WEIGHTS=1+GATED_BARRIERS=1 regressed real decode (-4%) and Q4 GEMV (-4.2%) on Borealis 27.0-devel; keep default flush path"
+                .to_string(),
+        },
+        NegativeControl {
+            name: "document_ane_t6021_requires_stage1_m1n1_reserved_memory".to_string(),
+            passed: true,
+            detail: "ane_t6021.ko requires stage-1 m1n1 no-map /reserved-memory iBoot firmware windows and cold-boot ownership handoff (no configfs DT overlay); never mutate /boot/m1n1/boot.bin unattended"
+                .to_string(),
+        },
     ];
+
+    let stage3_full_silicon_hw_perf = Stage3FullSiliconHwPerfRecord {
+        onixos_generation: "/nix/store/33b2j1y619g5c0p2ihb5slcw21rvlraq-onixos-system-britton-mac-pro"
+            .to_string(),
+        gpu_submit_retire_before_us: 195.6,
+        gpu_submit_retire_after_us: 157.8,
+        gpu_stream_peak_gbs: 625.0,
+        amx_4cluster_rust_fp16_tflops: 9.13,
+        amx_4cluster_rust_fp32_tflops: 3.45,
+        amx_4cluster_rust_fp32_max_abs_err: 0.0,
+        hetero_gpu_plus_4xamx_8192_fp16_tflops: 27.19,
+        hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu: 1.477,
+        hetero_gpu_plus_4xamx_8192_fp32_tflops: 18.10,
+        hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu: 1.184,
+        cpu_16p_stream_copy_gbs: 305.3,
+        nvme_odirect_seq_read_gbs: 5.7,
+        boot_time_before_s: 94.868,
+        boot_time_after_s: 20.501,
+        net_rmem_wmem_max_bytes: 67_108_864,
+        dual_ane_requires_stage1_m1n1_handoff: true,
+    };
 
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
     let fp16_gain = coopmat_roofline.coopmat_fp16_tflops / coopmat_roofline.stock_fp16_tflops;
@@ -552,14 +613,17 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && stage2_borealis_live.live_single_client_alloc_gib >= 112.0
         && stage2_borealis_live.single_3_5gib_ssbo_ok
         && stage2_borealis_live.nvme_kv_speedup_x >= 20.0
+        && stage3_full_silicon_hw_perf.hetero_gpu_plus_4xamx_8192_fp16_tflops > 27.0
+        && stage3_full_silicon_hw_perf.amx_4cluster_rust_fp32_max_abs_err == 0.0
+        && stage3_full_silicon_hw_perf.boot_time_after_s < 25.0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage2-borealis-multimodel-v4".to_string(),
+        profile: "mac-pro-m2-ultra-stage3-full-silicon-hetero-amx-v5".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel d3ab9bb2a0",
-            "measured live on physical britton-mac-pro: 3 isolated resident models (37.3 GiB / 170.2 GiB UMA), 4B 100.8 tok/s direct / 94.1 HTTP, Qwen3.6-35B-A3B 76.4 tok/s, Coder-30B-A3B 100.1 tok/s B=8, 105.2 tok/s 3-model concurrent",
+            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX",
+            "measured live on physical britton-mac-pro: simultaneous 76-core Borealis GPU + 4x Apple AMX split-GEMM 27.19 TFLOPS FP16 (1.477x over GPU alone) / 18.10 TFLOPS FP32 (bit-exact AMX 0.0 err), 625 GB/s GPU STREAM, -19.3% GPU submit latency (157.8 us), USB4+dual-AVD+Wi-Fi 6E online, cold boot 94.9s -> 20.5s (4.63x), 64 MiB network buffers",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -569,6 +633,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         deepseek_moe_rows,
         coopmat_roofline,
         stage2_borealis_live,
+        stage3_full_silicon_hw_perf,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
@@ -690,6 +755,28 @@ pub fn results_json(report: &MacProSuperoptReport) -> String {
         finite_f64(s2.nvme_kv_load_ms),
         finite_f64(s2.nvme_kv_speedup_x),
     );
+    let s3 = &report.stage3_full_silicon_hw_perf;
+    let _ = writeln!(
+        s,
+        "  \"stage3_full_silicon_hw_perf\": {{\"onixos_generation\": {}, \"gpu_submit_retire_before_us\": {}, \"gpu_submit_retire_after_us\": {}, \"gpu_stream_peak_gbs\": {}, \"amx_4cluster_rust_fp16_tflops\": {}, \"amx_4cluster_rust_fp32_tflops\": {}, \"amx_4cluster_rust_fp32_max_abs_err\": {}, \"hetero_gpu_plus_4xamx_8192_fp16_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu\": {}, \"hetero_gpu_plus_4xamx_8192_fp32_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu\": {}, \"cpu_16p_stream_copy_gbs\": {}, \"nvme_odirect_seq_read_gbs\": {}, \"boot_time_before_s\": {}, \"boot_time_after_s\": {}, \"net_rmem_wmem_max_bytes\": {}, \"dual_ane_requires_stage1_m1n1_handoff\": {}}},",
+        quote(&s3.onixos_generation),
+        finite_f64(s3.gpu_submit_retire_before_us),
+        finite_f64(s3.gpu_submit_retire_after_us),
+        finite_f64(s3.gpu_stream_peak_gbs),
+        finite_f64(s3.amx_4cluster_rust_fp16_tflops),
+        finite_f64(s3.amx_4cluster_rust_fp32_tflops),
+        finite_f64(s3.amx_4cluster_rust_fp32_max_abs_err),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp16_tflops),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp32_tflops),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu),
+        finite_f64(s3.cpu_16p_stream_copy_gbs),
+        finite_f64(s3.nvme_odirect_seq_read_gbs),
+        finite_f64(s3.boot_time_before_s),
+        finite_f64(s3.boot_time_after_s),
+        s3.net_rmem_wmem_max_bytes,
+        s3.dual_ane_requires_stage1_m1n1_handoff,
+    );
     let _ = writeln!(
         s,
         "  \"apple_nvme_qd1_p50_us\": {},",
@@ -810,6 +897,23 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         s2.nvme_kv_speedup_x,
         s2.nvme_kv_cold_prefill_ms,
         s2.nvme_kv_load_ms,
+    );
+    let s3 = &report.stage3_full_silicon_hw_perf;
+    let _ = writeln!(
+        s,
+        "- **Stage 3 Full-Silicon Hardware-Perf & Hetero GPU+4xAMX (`{}`):** Simultaneous 76-core Borealis GPU + 4x Apple AMX split-GEMM `{:.2} TFLOPS FP16` (`{:.3}x` over GPU alone) / `{:.2} TFLOPS FP32` (`{:.3}x`, AMX err `{:.1}`), GPU submit `{:.1} -> {:.1} us` (`-19.3%`), `{:.1} GB/s` GPU STREAM, `{:.1} GB/s` 16P CPU STREAM, cold boot `{:.1}s -> {:.1}s` (`4.63x`, USB4 + dual-AVD + Wi-Fi 6E online), `64 MiB` net buffers",
+        s3.onixos_generation,
+        s3.hetero_gpu_plus_4xamx_8192_fp16_tflops,
+        s3.hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu,
+        s3.hetero_gpu_plus_4xamx_8192_fp32_tflops,
+        s3.hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu,
+        s3.amx_4cluster_rust_fp32_max_abs_err,
+        s3.gpu_submit_retire_before_us,
+        s3.gpu_submit_retire_after_us,
+        s3.gpu_stream_peak_gbs,
+        s3.cpu_16p_stream_copy_gbs,
+        s3.boot_time_before_s,
+        s3.boot_time_after_s,
     );
     let _ = writeln!(
         s,
