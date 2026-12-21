@@ -29,6 +29,7 @@ use inference_lab::{
     split_m2_p150, stage, structured_read, tensorlean_kernel_verify, theta_weight_space,
     tiered_eval, tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
     unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion, wave10_sm121_stack,
+    wave11_exl3_w13_guard,
 };
 
 const HELP: &str = "\
@@ -107,6 +108,7 @@ Batch 6 commands (#47-#51, #53-#55, #57, #59, #61):
   engram-nvme-io          Engram SSD-paged embedding I/O analyzer (pread vs io_uring vs O_DIRECT vs packed 4KB)
   exl3-moe-spec-guard     EXL3 MoE SM121a compact-grid SM saturation, SPEC_K concurrency Pareto & KV guard
   wave10-sm121-stack      Pass 8 Wave 10 SM121a stack (engram.wkv RowTP, DSpark MXFP4 MoE, NCCL CH4 RoCEv2)
+  wave11-exl3-w13-guard   Pass 9 Wave 11 SM121a hybrid EXL3 w13 NW=2 occupancy & direct mHC crossover guard
   harness-lora-compare    Issue #49 Harness-specific LoRA vs base/prompt/harness & overlap contamination audit
   latent-feedback         Issue #50 Data-limited latent feedback vs matched-FLOP extra-epoch control
   simplehc-mhc            Issue #51 SimpleHC vs DeepSeek mHC (Sinkhorn-Knopp) overhead & loss beside #33
@@ -256,6 +258,7 @@ enum Command {
     EngramNvmeIo(PathBuf, Option<PathBuf>),
     Exl3MoeSpecGuard(PathBuf),
     Wave10Sm121Stack(PathBuf),
+    Wave11Exl3W13Guard(PathBuf),
     SparkKvCheckpoint(PathBuf),
     SparkCopyDrafter(PathBuf),
     HypertuneKvAdapters(PathBuf),
@@ -467,6 +470,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "engram-nvme-io" => Ok(Command::EngramNvmeIo(out, None)),
                 "exl3-moe-spec-guard" => Ok(Command::Exl3MoeSpecGuard(out)),
                 "wave10-sm121-stack" => Ok(Command::Wave10Sm121Stack(out)),
+                "wave11-exl3-w13-guard" => Ok(Command::Wave11Exl3W13Guard(out)),
                 "harness-lora-compare" => Ok(Command::HarnessLoraCompare(out)),
                 "latent-feedback" => Ok(Command::LatentFeedback(out)),
                 "simplehc-mhc" => Ok(Command::SimpleHcMhc(out)),
@@ -1209,6 +1213,14 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
+        Command::Wave11Exl3W13Guard(path) => {
+            let report = wave11_exl3_w13_guard::run_default_harness()?;
+            let inputs = wave11_exl3_w13_guard::inputs_json(&report);
+            let results = wave11_exl3_w13_guard::results_json(&report);
+            let summary = wave11_exl3_w13_guard::summary_markdown(&report);
+            publish(&path, &inputs, &results, &summary)?;
+            Ok(summary)
+        }
         Command::SparkKvCheckpoint(path) => {
             let report = spark_kv_checkpoint::run_default_harness()?;
             let inputs = spark_kv_checkpoint::inputs_json(&report);
@@ -1807,6 +1819,7 @@ mod tests {
             "engram-nvme-io",
             "exl3-moe-spec-guard",
             "wave10-sm121-stack",
+            "wave11-exl3-w13-guard",
             "harness-lora-compare",
             "latent-feedback",
             "simplehc-mhc",
