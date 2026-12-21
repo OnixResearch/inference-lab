@@ -1,0 +1,13 @@
+#!/run/current-system/sw/bin/bash
+set -euo pipefail
+
+export PATH=/run/current-system/sw/bin:/run/wrappers/bin:/usr/bin:/bin
+[[ $(hostname -s) == britton-mac-pro ]] || { echo 'mlx-review requires britton-mac-pro' >&2; exit 1; }
+app=$(dirname -- "$(readlink -e -- "$0")")
+exec systemd-run --quiet --wait --pipe --collect --unit=mlx-review \
+  -p DynamicUser=yes -p NoNewPrivileges=yes -p PrivateNetwork=yes \
+  -p ProtectHome=yes -p ProtectSystem=strict -p 'RestrictAddressFamilies=AF_UNIX' \
+  -p DevicePolicy=closed -p 'DeviceAllow=/dev/dri/renderD128 rw' \
+  --setenv=HOME=/var/empty --setenv=MESA_SHADER_CACHE_DISABLE=true \
+  -p MemoryMax=24G -p MemorySwapMax=0 -p RuntimeMaxSec=20min \
+  /nix/var/nix/profiles/mlx-fast/bin/mlx-omarchy -IB "$app/review.py" "$app/assets" "$@"
