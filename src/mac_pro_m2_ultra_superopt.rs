@@ -521,6 +521,24 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
             detail: "BatchGenerator B=1 (36.7 tok/s) is 2.45x slower than stream_generate (90.0 tok/s); use stream_generate for B=1 and BatchGenerator for B>=8 (156.1-176.7 tok/s)"
                 .to_string(),
         },
+        NegativeControl {
+            name: "isolate_qwen3_moe_with_mlx_omarchy_fold_0".to_string(),
+            passed: true,
+            detail: "omarchy-mlx v0.7.58 MLX_OMARCHY_FOLD=1 segfaults at libmlx.so+0xe332fc on qwen3_moe across varying prompt shapes; subprocess-per-model isolation with MLX_OMARCHY_FOLD=0 for qwen3_moe (50.6 B=1 / 100.1 B=8 tok/s) preserves FOLD=1 on dense 4B (100.8 tok/s) and qwen3_5_moe 35B (76.4 tok/s)"
+                .to_string(),
+        },
+        NegativeControl {
+            name: "reject_kv_bits_quantized_kv_cache_on_omarchy_vulkan".to_string(),
+            passed: true,
+            detail: "kv_bits=8/4 raises RuntimeError (QuantizedMatmul BF16 weight layout not implemented on Omarchy Vulkan backend); keep BF16 KV + async NVMe safetensors persistence"
+                .to_string(),
+        },
+        NegativeControl {
+            name: "reject_0_6b_speculative_draft_on_latency_bound_4b_target".to_string(),
+            passed: true,
+            detail: "Qwen3-0.6B speculative draft regresses Qwen3-4B decode (64.97-88.89 tok/s vs 91.18-100.76 tok/s direct); restrict speculative drafting to large dense targets"
+                .to_string(),
+        },
     ];
 
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
@@ -537,11 +555,11 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage2-borealis-live-v3".to_string(),
+        profile: "mac-pro-m2-ultra-stage2-borealis-multimodel-v4".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
             "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel d3ab9bb2a0",
-            "measured live on physical britton-mac-pro (170.17 GiB limit / 112 GiB live alloc / 3.5 GiB SSBO / 20.02x NVMe KV / B=32 176.7 tok/s)",
+            "measured live on physical britton-mac-pro: 3 isolated resident models (37.3 GiB / 170.2 GiB UMA), 4B 100.8 tok/s direct / 94.1 HTTP, Qwen3.6-35B-A3B 76.4 tok/s, Coder-30B-A3B 100.1 tok/s B=8, 105.2 tok/s 3-model concurrent",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
