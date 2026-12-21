@@ -120,3 +120,4 @@ pub mod tufazip_online_codec;
 pub mod unlimited_ocr_longdoc;
 pub mod varloop_budget_protocol;
 pub mod vision_infusion;
+pub mod wave10_sm121_stack;

@@ -28,7 +28,7 @@ use inference_lab::{
     simplehc_mhc, spark_copydrafter, spark_engines, spark_kv_checkpoint, spark_rdma_tp, sparse_moe,
     split_m2_p150, stage, structured_read, tensorlean_kernel_verify, theta_weight_space,
     tiered_eval, tkcc_hillclimb_profile, tokenizer, trace, ttf_ternary_qwen, tufazip_online_codec,
-    unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion,
+    unlimited_ocr_longdoc, varloop_budget_protocol, vision_infusion, wave10_sm121_stack,
 };
 
 const HELP: &str = "\
@@ -106,6 +106,7 @@ Batch 6 commands (#47-#51, #53-#55, #57, #59, #61):
   nvme-coalescing         Issue #48 NVMe interrupt coalescing controlled host variable for SSD-paged tables
   engram-nvme-io          Engram SSD-paged embedding I/O analyzer (pread vs io_uring vs O_DIRECT vs packed 4KB)
   exl3-moe-spec-guard     EXL3 MoE SM121a compact-grid SM saturation, SPEC_K concurrency Pareto & KV guard
+  wave10-sm121-stack      Pass 8 Wave 10 SM121a stack (engram.wkv RowTP, DSpark MXFP4 MoE, NCCL CH4 RoCEv2)
   harness-lora-compare    Issue #49 Harness-specific LoRA vs base/prompt/harness & overlap contamination audit
   latent-feedback         Issue #50 Data-limited latent feedback vs matched-FLOP extra-epoch control
   simplehc-mhc            Issue #51 SimpleHC vs DeepSeek mHC (Sinkhorn-Knopp) overhead & loss beside #33
@@ -254,6 +255,7 @@ enum Command {
     SparkRdmaTp(PathBuf, Option<PathBuf>),
     EngramNvmeIo(PathBuf, Option<PathBuf>),
     Exl3MoeSpecGuard(PathBuf),
+    Wave10Sm121Stack(PathBuf),
     SparkKvCheckpoint(PathBuf),
     SparkCopyDrafter(PathBuf),
     HypertuneKvAdapters(PathBuf),
@@ -464,6 +466,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 "nvme-coalescing" => Ok(Command::NvmeCoalescing(out, None)),
                 "engram-nvme-io" => Ok(Command::EngramNvmeIo(out, None)),
                 "exl3-moe-spec-guard" => Ok(Command::Exl3MoeSpecGuard(out)),
+                "wave10-sm121-stack" => Ok(Command::Wave10Sm121Stack(out)),
                 "harness-lora-compare" => Ok(Command::HarnessLoraCompare(out)),
                 "latent-feedback" => Ok(Command::LatentFeedback(out)),
                 "simplehc-mhc" => Ok(Command::SimpleHcMhc(out)),
@@ -1198,6 +1201,14 @@ fn run(command: Command) -> Result<String, String> {
             publish(&path, &inputs, &results, &summary)?;
             Ok(summary)
         }
+        Command::Wave10Sm121Stack(path) => {
+            let report = wave10_sm121_stack::run_default_harness()?;
+            let inputs = wave10_sm121_stack::inputs_json(&report);
+            let results = wave10_sm121_stack::results_json(&report);
+            let summary = wave10_sm121_stack::summary_markdown(&report);
+            publish(&path, &inputs, &results, &summary)?;
+            Ok(summary)
+        }
         Command::SparkKvCheckpoint(path) => {
             let report = spark_kv_checkpoint::run_default_harness()?;
             let inputs = spark_kv_checkpoint::inputs_json(&report);
@@ -1795,6 +1806,7 @@ mod tests {
             "nvme-coalescing",
             "engram-nvme-io",
             "exl3-moe-spec-guard",
+            "wave10-sm121-stack",
             "harness-lora-compare",
             "latent-feedback",
             "simplehc-mhc",
