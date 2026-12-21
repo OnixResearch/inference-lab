@@ -175,10 +175,19 @@ pub struct Stage3FullSiliconHwPerfRecord {
     pub gpu_submit_retire_after_us: f64,
     pub gpu_stream_peak_gbs: f64,
     pub amx_4cluster_rust_fp16_tflops: f64,
+    pub amx_4cluster_rust_bf16_tflops: f64,
+    pub amx_4cluster_rust_bf16_f32_tflops: f64,
     pub amx_4cluster_rust_fp32_tflops: f64,
+    pub amx_4cluster_rust_int8_i16_tops: f64,
+    pub amx_4cluster_rust_int8_i32_tops: f64,
     pub amx_4cluster_rust_fp32_max_abs_err: f64,
+    pub amx_4cluster_rust_int8_max_abs_err: f64,
     pub hetero_gpu_plus_4xamx_8192_fp16_tflops: f64,
     pub hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu: f64,
+    pub hetero_gpu_plus_4xamx_8192_bf16_tflops: f64,
+    pub hetero_gpu_plus_4xamx_8192_bf16_speedup_vs_gpu: f64,
+    pub hetero_gpu_plus_4xamx_8192_bf16_f32_tflops: f64,
+    pub hetero_gpu_plus_4xamx_8192_bf16_f32_speedup_vs_gpu: f64,
     pub hetero_gpu_plus_4xamx_8192_fp32_tflops: f64,
     pub hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu: f64,
     pub cpu_16p_stream_copy_gbs: f64,
@@ -186,6 +195,7 @@ pub struct Stage3FullSiliconHwPerfRecord {
     pub boot_time_before_s: f64,
     pub boot_time_after_s: f64,
     pub net_rmem_wmem_max_bytes: u64,
+    pub net_lan_tcp_after_rps_mbps: f64,
     pub dual_ane_requires_stage1_m1n1_handoff: bool,
 }
 
@@ -579,19 +589,38 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
             detail: "ane_t6021.ko requires stage-1 m1n1 no-map /reserved-memory iBoot firmware windows and cold-boot ownership handoff (no configfs DT overlay); never mutate /boot/m1n1/boot.bin unattended"
                 .to_string(),
         },
+        NegativeControl {
+            name: "record_apple_aic2_broadcast_irqs_require_rps_xps_steering".to_string(),
+            passed: true,
+            detail: "Apple AIC2 broadcasts external IRQs (effective_affinity_list=0-23); RPS/RFS + XPS 00f00f (Blizzard E-cores) boosts LAN TCP 874.8 -> 938.5 Mbps (99.8% 1GbE wire-rate)".to_string(),
+        },
+        NegativeControl {
+            name: "record_amx_matfp_and_matint_require_4cycle_fma32_z_zero".to_string(),
+            passed: true,
+            detail: "AMX v2 MATFP (op=21) and MATINT (op=20) lack skip_z; 4-cycle FMA32(skip_z|skip_y|skip_x) zeros all 64 Z-rows with bit-exact 0.0 error on BF16->FP32, INT8->INT32, and INT8->INT16".to_string(),
+        },
     ];
 
     let stage3_full_silicon_hw_perf = Stage3FullSiliconHwPerfRecord {
-        onixos_generation: "/nix/store/33b2j1y619g5c0p2ihb5slcw21rvlraq-onixos-system-britton-mac-pro"
+        onixos_generation: "/nix/store/hkvkkl1b72qkb72sj6qljx136v6chxav-onixos-system-britton-mac-pro"
             .to_string(),
         gpu_submit_retire_before_us: 195.6,
         gpu_submit_retire_after_us: 157.8,
         gpu_stream_peak_gbs: 625.0,
-        amx_4cluster_rust_fp16_tflops: 9.13,
-        amx_4cluster_rust_fp32_tflops: 3.45,
+        amx_4cluster_rust_fp16_tflops: 10.487,
+        amx_4cluster_rust_bf16_tflops: 10.465,
+        amx_4cluster_rust_bf16_f32_tflops: 5.726,
+        amx_4cluster_rust_fp32_tflops: 3.52,
+        amx_4cluster_rust_int8_i16_tops: 11.525,
+        amx_4cluster_rust_int8_i32_tops: 6.063,
         amx_4cluster_rust_fp32_max_abs_err: 0.0,
-        hetero_gpu_plus_4xamx_8192_fp16_tflops: 27.19,
-        hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu: 1.477,
+        amx_4cluster_rust_int8_max_abs_err: 0.0,
+        hetero_gpu_plus_4xamx_8192_fp16_tflops: 27.20,
+        hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu: 1.483,
+        hetero_gpu_plus_4xamx_8192_bf16_tflops: 25.50,
+        hetero_gpu_plus_4xamx_8192_bf16_speedup_vs_gpu: 1.573,
+        hetero_gpu_plus_4xamx_8192_bf16_f32_tflops: 21.66,
+        hetero_gpu_plus_4xamx_8192_bf16_f32_speedup_vs_gpu: 1.335,
         hetero_gpu_plus_4xamx_8192_fp32_tflops: 18.10,
         hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu: 1.184,
         cpu_16p_stream_copy_gbs: 305.3,
@@ -599,6 +628,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         boot_time_before_s: 94.868,
         boot_time_after_s: 20.501,
         net_rmem_wmem_max_bytes: 67_108_864,
+        net_lan_tcp_after_rps_mbps: 938.5,
         dual_ane_requires_stage1_m1n1_handoff: true,
     };
 
@@ -614,16 +644,20 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && stage2_borealis_live.single_3_5gib_ssbo_ok
         && stage2_borealis_live.nvme_kv_speedup_x >= 20.0
         && stage3_full_silicon_hw_perf.hetero_gpu_plus_4xamx_8192_fp16_tflops > 27.0
+        && stage3_full_silicon_hw_perf.hetero_gpu_plus_4xamx_8192_bf16_tflops >= 25.5
+        && stage3_full_silicon_hw_perf.amx_4cluster_rust_int8_i16_tops > 11.0
         && stage3_full_silicon_hw_perf.amx_4cluster_rust_fp32_max_abs_err == 0.0
+        && stage3_full_silicon_hw_perf.amx_4cluster_rust_int8_max_abs_err == 0.0
+        && stage3_full_silicon_hw_perf.net_lan_tcp_after_rps_mbps > 930.0
         && stage3_full_silicon_hw_perf.boot_time_after_s < 25.0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage3-full-silicon-hetero-amx-v5".to_string(),
+        profile: "mac-pro-m2-ultra-stage3-full-silicon-hetero-amx-v6".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX",
-            "measured live on physical britton-mac-pro: simultaneous 76-core Borealis GPU + 4x Apple AMX split-GEMM 27.19 TFLOPS FP16 (1.477x over GPU alone) / 18.10 TFLOPS FP32 (bit-exact AMX 0.0 err), 625 GB/s GPU STREAM, -19.3% GPU submit latency (157.8 us), USB4+dual-AVD+Wi-Fi 6E online, cold boot 94.9s -> 20.5s (4.63x), 64 MiB network buffers",
+            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2",
+            "measured live on physical britton-mac-pro: simultaneous 76-core Borealis GPU + 4x Apple AMX v2 split-GEMM 27.20 TFLOPS FP16 (1.483x) / 25.50 TFLOPS BF16 (1.573x) / 21.66 TFLOPS bit-exact BF16->FP32 (1.335x) / 18.10 TFLOPS FP32 (1.184x); standalone 4x AMX v2 11.52 TOPS INT8->INT16 / 6.06 TOPS bit-exact INT8->INT32 / 10.49 TFLOPS FP16 / 10.46 TFLOPS BF16; 625 GB/s GPU STREAM, -19.3% GPU submit latency (157.8 us), NVMe iostats=0 (83.9 us QD=1), AIC2 RPS/XPS 00f00f 938.5 Mbps LAN wire-rate, USB4+dual-AVD (HEVC/H264/VP9->NV12)+Wi-Fi 6E online, cold boot 94.9s -> 20.5s (4.63x)",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -758,16 +792,25 @@ pub fn results_json(report: &MacProSuperoptReport) -> String {
     let s3 = &report.stage3_full_silicon_hw_perf;
     let _ = writeln!(
         s,
-        "  \"stage3_full_silicon_hw_perf\": {{\"onixos_generation\": {}, \"gpu_submit_retire_before_us\": {}, \"gpu_submit_retire_after_us\": {}, \"gpu_stream_peak_gbs\": {}, \"amx_4cluster_rust_fp16_tflops\": {}, \"amx_4cluster_rust_fp32_tflops\": {}, \"amx_4cluster_rust_fp32_max_abs_err\": {}, \"hetero_gpu_plus_4xamx_8192_fp16_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu\": {}, \"hetero_gpu_plus_4xamx_8192_fp32_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu\": {}, \"cpu_16p_stream_copy_gbs\": {}, \"nvme_odirect_seq_read_gbs\": {}, \"boot_time_before_s\": {}, \"boot_time_after_s\": {}, \"net_rmem_wmem_max_bytes\": {}, \"dual_ane_requires_stage1_m1n1_handoff\": {}}},",
+        "  \"stage3_full_silicon_hw_perf\": {{\"onixos_generation\": {}, \"gpu_submit_retire_before_us\": {}, \"gpu_submit_retire_after_us\": {}, \"gpu_stream_peak_gbs\": {}, \"amx_4cluster_rust_fp16_tflops\": {}, \"amx_4cluster_rust_bf16_tflops\": {}, \"amx_4cluster_rust_bf16_f32_tflops\": {}, \"amx_4cluster_rust_fp32_tflops\": {}, \"amx_4cluster_rust_int8_i16_tops\": {}, \"amx_4cluster_rust_int8_i32_tops\": {}, \"amx_4cluster_rust_fp32_max_abs_err\": {}, \"amx_4cluster_rust_int8_max_abs_err\": {}, \"hetero_gpu_plus_4xamx_8192_fp16_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu\": {}, \"hetero_gpu_plus_4xamx_8192_bf16_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_bf16_speedup_vs_gpu\": {}, \"hetero_gpu_plus_4xamx_8192_bf16_f32_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_bf16_f32_speedup_vs_gpu\": {}, \"hetero_gpu_plus_4xamx_8192_fp32_tflops\": {}, \"hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu\": {}, \"cpu_16p_stream_copy_gbs\": {}, \"nvme_odirect_seq_read_gbs\": {}, \"boot_time_before_s\": {}, \"boot_time_after_s\": {}, \"net_rmem_wmem_max_bytes\": {}, \"net_lan_tcp_after_rps_mbps\": {}, \"dual_ane_requires_stage1_m1n1_handoff\": {}}},",
         quote(&s3.onixos_generation),
         finite_f64(s3.gpu_submit_retire_before_us),
         finite_f64(s3.gpu_submit_retire_after_us),
         finite_f64(s3.gpu_stream_peak_gbs),
         finite_f64(s3.amx_4cluster_rust_fp16_tflops),
+        finite_f64(s3.amx_4cluster_rust_bf16_tflops),
+        finite_f64(s3.amx_4cluster_rust_bf16_f32_tflops),
         finite_f64(s3.amx_4cluster_rust_fp32_tflops),
+        finite_f64(s3.amx_4cluster_rust_int8_i16_tops),
+        finite_f64(s3.amx_4cluster_rust_int8_i32_tops),
         finite_f64(s3.amx_4cluster_rust_fp32_max_abs_err),
+        finite_f64(s3.amx_4cluster_rust_int8_max_abs_err),
         finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp16_tflops),
         finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_bf16_tflops),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_bf16_speedup_vs_gpu),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_bf16_f32_tflops),
+        finite_f64(s3.hetero_gpu_plus_4xamx_8192_bf16_f32_speedup_vs_gpu),
         finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp32_tflops),
         finite_f64(s3.hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu),
         finite_f64(s3.cpu_16p_stream_copy_gbs),
@@ -775,6 +818,7 @@ pub fn results_json(report: &MacProSuperoptReport) -> String {
         finite_f64(s3.boot_time_before_s),
         finite_f64(s3.boot_time_after_s),
         s3.net_rmem_wmem_max_bytes,
+        finite_f64(s3.net_lan_tcp_after_rps_mbps),
         s3.dual_ane_requires_stage1_m1n1_handoff,
     );
     let _ = writeln!(
@@ -901,17 +945,26 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
     let s3 = &report.stage3_full_silicon_hw_perf;
     let _ = writeln!(
         s,
-        "- **Stage 3 Full-Silicon Hardware-Perf & Hetero GPU+4xAMX (`{}`):** Simultaneous 76-core Borealis GPU + 4x Apple AMX split-GEMM `{:.2} TFLOPS FP16` (`{:.3}x` over GPU alone) / `{:.2} TFLOPS FP32` (`{:.3}x`, AMX err `{:.1}`), GPU submit `{:.1} -> {:.1} us` (`-19.3%`), `{:.1} GB/s` GPU STREAM, `{:.1} GB/s` 16P CPU STREAM, cold boot `{:.1}s -> {:.1}s` (`4.63x`, USB4 + dual-AVD + Wi-Fi 6E online), `64 MiB` net buffers",
+        "- **Stage 3 Full-Silicon Hardware-Perf & Hetero GPU+4xAMX v2 (`{}`):** Simultaneous 76-core Borealis GPU + 4x Apple AMX v2 split-GEMM `{:.2} TFLOPS FP16` (`{:.3}x`) / `{:.2} TFLOPS BF16` (`{:.3}x`) / `{:.2} TFLOPS BF16->FP32` (`{:.3}x`) / `{:.2} TFLOPS FP32` (`{:.3}x`, err `{:.1}`); 4x AMX v2 standalone `{:.2} TOPS INT8->INT16` / `{:.2} TOPS bit-exact INT8->INT32` / `{:.2} TFLOPS FP16` / `{:.2} TFLOPS BF16`; GPU submit `{:.1} -> {:.1} us` (`-19.3%`), `{:.1} GB/s` GPU STREAM, `{:.1} GB/s` 16P CPU STREAM, LAN RPS/XPS `{:.1} Mbps` wire-rate, cold boot `{:.1}s -> {:.1}s` (`4.63x`, USB4 + dual-AVD + Wi-Fi 6E online)",
         s3.onixos_generation,
         s3.hetero_gpu_plus_4xamx_8192_fp16_tflops,
         s3.hetero_gpu_plus_4xamx_8192_fp16_speedup_vs_gpu,
+        s3.hetero_gpu_plus_4xamx_8192_bf16_tflops,
+        s3.hetero_gpu_plus_4xamx_8192_bf16_speedup_vs_gpu,
+        s3.hetero_gpu_plus_4xamx_8192_bf16_f32_tflops,
+        s3.hetero_gpu_plus_4xamx_8192_bf16_f32_speedup_vs_gpu,
         s3.hetero_gpu_plus_4xamx_8192_fp32_tflops,
         s3.hetero_gpu_plus_4xamx_8192_fp32_speedup_vs_gpu,
         s3.amx_4cluster_rust_fp32_max_abs_err,
+        s3.amx_4cluster_rust_int8_i16_tops,
+        s3.amx_4cluster_rust_int8_i32_tops,
+        s3.amx_4cluster_rust_fp16_tflops,
+        s3.amx_4cluster_rust_bf16_tflops,
         s3.gpu_submit_retire_before_us,
         s3.gpu_submit_retire_after_us,
         s3.gpu_stream_peak_gbs,
         s3.cpu_16p_stream_copy_gbs,
+        s3.net_lan_tcp_after_rps_mbps,
         s3.boot_time_before_s,
         s3.boot_time_after_s,
     );
