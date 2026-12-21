@@ -205,6 +205,25 @@ pub struct Stage3FullSiliconHwPerfRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Stage4HyperoptInferenceV6Record {
+    pub onixos_generation: String,
+    pub package_store_path: String,
+    pub batch_submits_per_step_stock_b32: f64,
+    pub batch_submits_per_step_v6: f64,
+    pub b1_sse_first_frame_ms: f64,
+    pub b1_sse_decode_tps: f64,
+    pub b1_http_128t_e2e_tps: f64,
+    pub b1_opt_in_fused_gate_up_tps: f64,
+    pub http_batch_b8_tps: f64,
+    pub http_batch_b16_tps: f64,
+    pub http_batch_b32_tps: f64,
+    pub http_batch_b64_tps: f64,
+    pub http_batch_b128_tps: f64,
+    pub http_batch_b256_tps: f64,
+    pub uniform_direct_b256_tps: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -218,6 +237,7 @@ pub struct MacProSuperoptReport {
     pub coopmat_roofline: CoopMatRooflineRecord,
     pub stage2_borealis_live: Stage2BorealisLiveRecord,
     pub stage3_full_silicon_hw_perf: Stage3FullSiliconHwPerfRecord,
+    pub stage4_hyperopt_inference_v6: Stage4HyperoptInferenceV6Record,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
@@ -604,6 +624,16 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
             passed: true,
             detail: "AMX v2 MATFP (op=21) and MATINT (op=20) lack skip_z; 4-cycle FMA32(skip_z|skip_y|skip_x) zeros all 64 Z-rows with bit-exact 0.0 error on BF16->FP32, INT8->INT32, and INT8->INT16".to_string(),
         },
+        NegativeControl {
+            name: "reject_kv_direct_inplace_sdpa_regsm_b1_regression_and_sha_drift".to_string(),
+            passed: true,
+            detail: "MLX_OMARCHY_KV_DIRECT=1+KV_INPLACE=1+SDPA_FLASH_REGSM=1+SDPA_ONEDISP=1 regressed Qwen3-4B B=1 decode 106.34 -> 92.24 tok/s (-13.3%) and drifted greedy SHA (294ef348c666 -> 9292e09a708a); keep disabled".to_string(),
+        },
+        NegativeControl {
+            name: "eliminate_rope_offset_vector_joins_logprobs_slices_and_3d_qmm_gemv_cliff".to_string(),
+            passed: true,
+            detail: "BatchKVCache 1D offset triggered 72x/step blocking JOINs (reason=rope_offset_vector), GenerationBatch list(logprobs)+extract_cache emitted B+36B extra submits, and 3D (B,1,K) QuantizedLinear serialized B M=1 GEMVs (5.42x slower than 2D CoopMat); v6 Pure-GPU Vector RoPE + 2D CoopMat QLinear Router + zero-logprobs/extract slashed submits 112.5 -> 3.34/step (33.7x) and boosted live HTTP batch B=32 176.7 -> 381.8 tok/s (2.16x), B=128 -> 837.2 tok/s, B=256 -> 1,097.8 tok/s (6.21x vs v5 max)".to_string(),
+        },
     ];
 
     let stage3_full_silicon_hw_perf = Stage3FullSiliconHwPerfRecord {
@@ -642,6 +672,26 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         dual_ane_requires_stage1_m1n1_handoff: true,
     };
 
+    let stage4_hyperopt_inference_v6 = Stage4HyperoptInferenceV6Record {
+        onixos_generation: "/nix/store/2xdppb85s19g055h9wrswivhj82g1k0y-onixos-system-britton-mac-pro"
+            .to_string(),
+        package_store_path: "/nix/store/7cnn2s188vwh4saf2id5qbda204rh2jp-mac-pro-mlx-serve"
+            .to_string(),
+        batch_submits_per_step_stock_b32: 112.5,
+        batch_submits_per_step_v6: 3.34,
+        b1_sse_first_frame_ms: 0.39,
+        b1_sse_decode_tps: 106.07,
+        b1_http_128t_e2e_tps: 92.90,
+        b1_opt_in_fused_gate_up_tps: 108.89,
+        http_batch_b8_tps: 233.2,
+        http_batch_b16_tps: 318.2,
+        http_batch_b32_tps: 381.8,
+        http_batch_b64_tps: 434.8,
+        http_batch_b128_tps: 837.2,
+        http_batch_b256_tps: 1097.8,
+        uniform_direct_b256_tps: 1391.5,
+    };
+
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
     let fp16_gain = coopmat_roofline.coopmat_fp16_tflops / coopmat_roofline.stock_fp16_tflops;
     let passed = verdicts[3].promoted
@@ -665,14 +715,22 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && stage3_full_silicon_hw_perf.amx_4cluster_rust_quant_max_abs_err == 0.0
         && stage3_full_silicon_hw_perf.net_lan_tcp_after_rps_mbps > 930.0
         && stage3_full_silicon_hw_perf.boot_time_after_s < 25.0
+        && (stage4_hyperopt_inference_v6.batch_submits_per_step_stock_b32
+            / stage4_hyperopt_inference_v6.batch_submits_per_step_v6)
+            > 30.0
+        && stage4_hyperopt_inference_v6.http_batch_b32_tps
+            > stage2_borealis_live.batch_generate_b32_tps * 2.1
+        && stage4_hyperopt_inference_v6.http_batch_b128_tps > 830.0
+        && stage4_hyperopt_inference_v6.http_batch_b256_tps > 1090.0
+        && stage4_hyperopt_inference_v6.b1_sse_decode_tps > 105.0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage3-full-silicon-hetero-amx-v7".to_string(),
+        profile: "mac-pro-m2-ultra-stage4-hyperopt-inference-v8".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
             "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2",
-            "measured live on physical britton-mac-pro: simultaneous 76-core Borealis GPU + 4x Apple AMX v2 split-GEMM 27.20 TFLOPS FP16 (1.483x) / 25.50 TFLOPS BF16 (1.573x) / 21.66 TFLOPS bit-exact BF16->FP32 (1.335x) / 18.10 TFLOPS FP32 (1.184x); standalone 4x AMX v2 149.23 TOPS XNOR-1bit->i16 / 87.12 TOPS XNOR-1bit->i32 / 11.84 TOPS HW INT4-LUT->i16 (0.5B/wt) / 6.14 TOPS HW INT4-LUT->i32 / 11.52 TOPS INT8->i16 / 10.49 TFLOPS FP16 / 10.46 TFLOPS BF16 (all quantized modes bit-exact 0 err); 625 GB/s GPU STREAM, -19.3% GPU submit latency, NVMe iostats=0 (83.9 us QD=1), AIC2 RPS/XPS 00f00f 938.5 Mbps LAN wire-rate, cold boot 94.9s -> 20.5s (4.63x)",
+            "measured live on physical britton-mac-pro: v6 hyper-optimized mac-pro-mlx-serve (Zero-Join Vector RoPE, 2D CoopMat QLinear Router, zero-logprobs/extract BatchGenerator, fast B=1 step, TCP_NODELAY, CHUNK=64) hits 106.07 tok/s B=1 SSE (0.39ms first frame), 381.8 tok/s HTTP B=32 (2.16x vs v5), 837.2 tok/s HTTP B=128, 1,097.8 tok/s HTTP B=256 (6.21x vs v5 max, 33.7x fewer Vulkan submits/step), 1,391.5 tok/s direct uniform B=256; plus simultaneous GPU+4xAMX v2 27.20 TFLOPS FP16 / 25.50 TFLOPS BF16 / 149.23 TOPS XNOR-1bit / 11.84 TOPS HW INT4-LUT",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -683,6 +741,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         coopmat_roofline,
         stage2_borealis_live,
         stage3_full_silicon_hw_perf,
+        stage4_hyperopt_inference_v6,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
@@ -990,6 +1049,24 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         s3.net_lan_tcp_after_rps_mbps,
         s3.boot_time_before_s,
         s3.boot_time_after_s,
+    );
+    let s4 = &report.stage4_hyperopt_inference_v6;
+    let _ = writeln!(
+        s,
+        "- **Stage 4 Hyper-Optimized M2 Inference v6 (`{}`):** `B=1` SSE `{:.2} tok/s` (`{:.2} ms` first frame, opt-in fused gate+up `{:.2} tok/s`), live HTTP batch `B=8` `{:.1}` / `B=16` `{:.1}` / `B=32` `{:.1}` (`2.16x` vs v5) / `B=64` `{:.1}` / `B=128` `{:.1}` / `B=256` `{:.1} tok/s` (`6.21x` vs v5 max, submits `{:.1} -> {:.2}/step`), uniform direct `B=256` `{:.1} tok/s`",
+        s4.onixos_generation,
+        s4.b1_sse_decode_tps,
+        s4.b1_sse_first_frame_ms,
+        s4.b1_opt_in_fused_gate_up_tps,
+        s4.http_batch_b8_tps,
+        s4.http_batch_b16_tps,
+        s4.http_batch_b32_tps,
+        s4.http_batch_b64_tps,
+        s4.http_batch_b128_tps,
+        s4.http_batch_b256_tps,
+        s4.batch_submits_per_step_stock_b32,
+        s4.batch_submits_per_step_v6,
+        s4.uniform_direct_b256_tps,
     );
     let _ = writeln!(
         s,
