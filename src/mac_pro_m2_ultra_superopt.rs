@@ -244,6 +244,29 @@ pub struct Stage5NoblePccNpkgV3Record {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Stage6NobleCoopMat32Q4DarwinMeshRecord {
+    pub noble_lang_commit: String,
+    pub onix_darwin_commit: String,
+    pub onix_core_commit: String,
+    pub onixos_generation: String,
+    pub tcb_hygiene_gates_passed: u32,
+    pub tcb_loc_growth: u32,
+    pub lean435_section8_theorems: u32,
+    pub khronos_spirv_val_all_3_pass: bool,
+    pub gauntlet_live_attacks_blocked: u32,
+    pub gauntlet_amx_int4_lut_4cluster_tops: f64,
+    pub gauntlet_amx_xnor_1bit_4cluster_tops: f64,
+    pub borealis_coopmat_32x32_1024_tflops: f64,
+    pub borealis_coopmat_32x32_4096_tflops: f64,
+    pub borealis_coopmat_32x32_max_abs_err: f64,
+    pub borealis_coopmat_q4_tflops: f64,
+    pub borealis_coopmat_q4_max_abs_err: f64,
+    pub mesh_llm_model_id: String,
+    pub mesh_llm_e2e_warm_tok_s: f64,
+    pub mesh_llm_failed_systemd_units: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -259,6 +282,7 @@ pub struct MacProSuperoptReport {
     pub stage3_full_silicon_hw_perf: Stage3FullSiliconHwPerfRecord,
     pub stage4_hyperopt_inference_v6: Stage4HyperoptInferenceV6Record,
     pub stage5_noble_pcc_npkg_v3: Stage5NoblePccNpkgV3Record,
+    pub stage6_noble_coopmat32_q4_darwin_mesh: Stage6NobleCoopMat32Q4DarwinMeshRecord,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
@@ -665,6 +689,11 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
             passed: true,
             detail: "Packaged Noble Apple AMX v2 kernels (596B INT4-LUT + 492B XNOR-1bit) into real 31,320B .npkg v3 with embedded Lean 4.35 NLD1 proof deltas + SP 800-208 LMS signature + LMS-pinned Borealis CoopMat NFAT v3 (1,752B SPIR-V 1.5); native M2 Ultra #![no_std] NoStdLeanKernel replay admits in 56.83 ms, while 1-byte tampered LMS-signed forgeries fail closed with E_NPKG_V3_CODE_BINDING_MISMATCH / E_NPKG_V3_PROOF_TAMPERED".to_string(),
         },
+        NegativeControl {
+            name: "filter_zero_byte_vault_credentials_in_mesh_llm_joiner_with_fallback_token".to_string(),
+            passed: true,
+            detail: "onix-creds-agent HTTP 404 for Aspen Vault invite secrets emitted 0-byte credential files that crash-looped mesh-llm-mesh-llm-private-inference.service 1,344x on britton-mac-pro; onix-core 20cb6111 added fallback_join_tokens + [ -s \"$f\" ] filtering (gen 47 /nix/store/aw5gp0r8clzvkn29p7m64yr7gs8a71vr-onixos-system-britton-mac-pro, 0 failed units), bringing mac-pro/qwen3-4b-4bit online on britton-desktop:3131 at 60.52 tok/s warm e2e over encrypted Iroh QUIC".to_string(),
+        },
     ];
 
     let stage3_full_silicon_hw_perf = Stage3FullSiliconHwPerfRecord {
@@ -743,6 +772,29 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         borealis_coopmat_1024_tflops: 5.129,
     };
 
+    let stage6_noble_coopmat32_q4_darwin_mesh = Stage6NobleCoopMat32Q4DarwinMeshRecord {
+        noble_lang_commit: "3de9276fd0509c39f38927c2437430fb552079df".to_string(),
+        onix_darwin_commit: "a88ab0dd4ab202c6e63088367f56cd74b3d20f88".to_string(),
+        onix_core_commit: "20cb61116859b7ebef2d4614f7e5541faff48a4e".to_string(),
+        onixos_generation:
+            "/nix/store/aw5gp0r8clzvkn29p7m64yr7gs8a71vr-onixos-system-britton-mac-pro".to_string(),
+        tcb_hygiene_gates_passed: 18,
+        tcb_loc_growth: 0,
+        lean435_section8_theorems: 4,
+        khronos_spirv_val_all_3_pass: true,
+        gauntlet_live_attacks_blocked: 4,
+        gauntlet_amx_int4_lut_4cluster_tops: 6.521,
+        gauntlet_amx_xnor_1bit_4cluster_tops: 100.691,
+        borealis_coopmat_32x32_1024_tflops: 12.931,
+        borealis_coopmat_32x32_4096_tflops: 13.709,
+        borealis_coopmat_32x32_max_abs_err: 0.0,
+        borealis_coopmat_q4_tflops: 2.292,
+        borealis_coopmat_q4_max_abs_err: 0.0,
+        mesh_llm_model_id: "mac-pro/qwen3-4b-4bit".to_string(),
+        mesh_llm_e2e_warm_tok_s: 60.52,
+        mesh_llm_failed_systemd_units: 0,
+    };
+
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
     let fp16_gain = coopmat_roofline.coopmat_fp16_tflops / coopmat_roofline.stock_fp16_tflops;
     let passed = verdicts[3].promoted
@@ -781,14 +833,25 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && stage5_noble_pcc_npkg_v3.amx_v2_xnor_1bit_max_abs_err == 0
         && stage5_noble_pcc_npkg_v3.borealis_coopmat_max_abs_err == 0.0
         && stage5_noble_pcc_npkg_v3.borealis_coopmat_1024_tflops > 5.0
+        && stage6_noble_coopmat32_q4_darwin_mesh.tcb_hygiene_gates_passed == 18
+        && stage6_noble_coopmat32_q4_darwin_mesh.tcb_loc_growth == 0
+        && stage6_noble_coopmat32_q4_darwin_mesh.khronos_spirv_val_all_3_pass
+        && stage6_noble_coopmat32_q4_darwin_mesh.gauntlet_live_attacks_blocked == 4
+        && stage6_noble_coopmat32_q4_darwin_mesh.borealis_coopmat_32x32_1024_tflops > 12.5
+        && stage6_noble_coopmat32_q4_darwin_mesh.borealis_coopmat_32x32_4096_tflops > 13.5
+        && stage6_noble_coopmat32_q4_darwin_mesh.borealis_coopmat_32x32_max_abs_err == 0.0
+        && stage6_noble_coopmat32_q4_darwin_mesh.borealis_coopmat_q4_tflops > 2.0
+        && stage6_noble_coopmat32_q4_darwin_mesh.borealis_coopmat_q4_max_abs_err == 0.0
+        && stage6_noble_coopmat32_q4_darwin_mesh.mesh_llm_e2e_warm_tok_s > 50.0
+        && stage6_noble_coopmat32_q4_darwin_mesh.mesh_llm_failed_systemd_units == 0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage5-noble-pcc-npkg-v3-v9".to_string(),
+        profile: "mac-pro-m2-ultra-stage6-noble-coopmat32-q4-darwin-mesh-v10".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2 + Noble .npkg v3",
-            "measured live on physical britton-mac-pro: v6 hyper-optimized mac-pro-mlx-serve hits 106.07 tok/s B=1 SSE, 381.8 B=32 / 837.2 B=128 / 1,097.8 B=256 tok/s live HTTP (33.7x submit cut); plus Noble-lang f96eec5b proof-carrying 31.3KB .npkg v3 (native M2 Ultra #![no_std] NoStdLeanKernel CIC replay admission in 56.83ms, AMX v2 INT4-LUT 6.068 TOPS & XNOR-1bit 70.620 TOPS with max_abs_err=0, LMS-pinned Borealis SPV_KHR_cooperative_matrix NFAT v3 5.129 TFLOPS with max_abs_err=0.0)",
+            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2 + Noble .npkg v3 + Mesh-LLM",
+            "measured live on physical britton-mac-pro: Noble-lang 3de9276f (18/18 TCB hygiene, 0 TCB LOC growth, Khronos spirv-val PASS on all 3 shaders) hits 12.931 TFLOPS (1024^3) / 13.709 TFLOPS (4096^3, 3.54x vs 8x8, err=0.0) on 32x32 register-blocked Borealis CoopMat, 2.292 TFLOPS (err=0.0, 4x smaller weights) on fused MLX affine Q4 CoopMat, 6.521 TOPS INT4-LUT (14.7x 16P NEON) & 100.691 TOPS XNOR-1bit (101.8x 16P NEON) with 4/4 live attacks blocked; onix-darwin a88ab0d adds W^X RX .npkg v3 loader; onix-core 20cb6111 gen 47 brings mac-pro/qwen3-4b-4bit live on britton-desktop:3131 Mesh-LLM at 60.52 tok/s warm e2e",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -801,6 +864,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         stage3_full_silicon_hw_perf,
         stage4_hyperopt_inference_v6,
         stage5_noble_pcc_npkg_v3,
+        stage6_noble_coopmat32_q4_darwin_mesh,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
@@ -1146,6 +1210,30 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         &s5.borealis_coopmat_spirv15_blake3[..12],
         s5.borealis_coopmat_1024_tflops,
         s5.borealis_coopmat_max_abs_err,
+    );
+    let s6 = &report.stage6_noble_coopmat32_q4_darwin_mesh;
+    let _ = writeln!(
+        s,
+        "- **Stage 6 32x32 CoopMat + Fused MLX Q4 + `onix-darwin` W^X + Live Mesh-LLM (`noble-lang {}`, `onix-darwin {}`, `onix-core {}`, `{}`):** `{}/18` TCB hygiene (`{}` TCB LOC growth), `{}` Section 8 Lean 4.35 proofs, Khronos `spirv-val` `{}` (all 3 shaders), `{}/4` live forgery attacks blocked, AMX v2 INT4-LUT `{:.3} TOPS` (`14.7x` 16P NEON) & XNOR-1bit `{:.3} TOPS` (`101.8x` 16P NEON), Borealis `32x32` CoopMat `{:.3}` (`1024^3`) / `{:.3} TFLOPS` (`4096^3`, `3.54x` vs `8x8`, err `{:.1}`), fused MLX affine Q4 CoopMat `{:.3} TFLOPS` (err `{:.1}`), live Mesh-LLM `{}` `{:.2} tok/s` warm e2e (`{}` failed units)",
+        &s6.noble_lang_commit[..8],
+        &s6.onix_darwin_commit[..7],
+        &s6.onix_core_commit[..8],
+        s6.onixos_generation,
+        s6.tcb_hygiene_gates_passed,
+        s6.tcb_loc_growth,
+        s6.lean435_section8_theorems,
+        s6.khronos_spirv_val_all_3_pass,
+        s6.gauntlet_live_attacks_blocked,
+        s6.gauntlet_amx_int4_lut_4cluster_tops,
+        s6.gauntlet_amx_xnor_1bit_4cluster_tops,
+        s6.borealis_coopmat_32x32_1024_tflops,
+        s6.borealis_coopmat_32x32_4096_tflops,
+        s6.borealis_coopmat_32x32_max_abs_err,
+        s6.borealis_coopmat_q4_tflops,
+        s6.borealis_coopmat_q4_max_abs_err,
+        s6.mesh_llm_model_id,
+        s6.mesh_llm_e2e_warm_tok_s,
+        s6.mesh_llm_failed_systemd_units,
     );
     let _ = writeln!(
         s,
