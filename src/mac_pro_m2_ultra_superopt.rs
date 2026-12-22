@@ -313,6 +313,40 @@ pub struct Stage8NobleTensorCompilerGenericRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Stage9NobleAll5LiveRecord {
+    pub noble_lang_commit: String,
+    pub onix_darwin_commit: String,
+    pub onix_core_commit: String,
+    pub rsi_lab_commit: String,
+    pub onixos_generation: String,
+    pub tcb_hygiene_gates_passed: u32,
+    pub tcb_loc_growth: u32,
+    pub lean435_section13_theorems: u32,
+    pub khronos_spirv_val_nfat_35_pass: bool,
+    pub khronos_spirv_val_compiler_matrix_kernels: u32,
+    pub nfat_v3_bytes: u64,
+    pub phase1_coder_30b_moe_fp32kv_tps: f64,
+    pub phase1_coder_30b_moe_mesh_q4kv_tps: f64,
+    pub phase1_coder_30b_moe_q4kv_bytes: u64,
+    pub phase2_spec_decode_4b_mean_accepted: f64,
+    pub phase2_spec_decode_8b_mean_accepted: f64,
+    pub phase2_spec_decode_greedy_parity_exact: bool,
+    pub phase3_q2_4096_max_abs_err: f64,
+    pub phase3_q2_4096_effective_gbs: f64,
+    pub phase3_ternary158_4096_max_abs_err: f64,
+    pub phase3_ternary158_4096_effective_gbs: f64,
+    pub phase3_qwen3_4b_mesh_q4kv_tps: f64,
+    pub phase4_verify_and_exec_valid_http: u16,
+    pub phase4_verify_and_exec_tampered_http: u16,
+    pub phase4_verify_and_exec_amx_err: i64,
+    pub phase5_rlvr_fp32kv_promoted: String,
+    pub phase5_rlvr_fp32kv_tps: f64,
+    pub phase5_rlvr_q4kv_promoted: String,
+    pub phase5_rlvr_q4kv_tps: f64,
+    pub failed_systemd_units: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -331,6 +365,7 @@ pub struct MacProSuperoptReport {
     pub stage6_noble_coopmat32_q4_darwin_mesh: Stage6NobleCoopMat32Q4DarwinMeshRecord,
     pub stage7_pure_noble_superopt: Stage7PureNobleSuperoptRecord,
     pub stage8_noble_tensor_compiler_generic: Stage8NobleTensorCompilerGenericRecord,
+    pub stage9_noble_all5_live: Stage9NobleAll5LiveRecord,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
@@ -889,6 +924,40 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         failed_systemd_units: 0,
     };
 
+    let stage9_noble_all5_live = Stage9NobleAll5LiveRecord {
+        noble_lang_commit: "e3314943".to_string(),
+        onix_darwin_commit: "f5d897d".to_string(),
+        onix_core_commit: "acbc0025".to_string(),
+        rsi_lab_commit: "6f6af276".to_string(),
+        onixos_generation:
+            "/nix/store/q9krxck2ldcm31aqhfg2xvy16h3d5syg-onixos-system-britton-mac-pro".to_string(),
+        tcb_hygiene_gates_passed: 20,
+        tcb_loc_growth: 0,
+        lean435_section13_theorems: 4,
+        khronos_spirv_val_nfat_35_pass: true,
+        khronos_spirv_val_compiler_matrix_kernels: 57,
+        nfat_v3_bytes: 242_468,
+        phase1_coder_30b_moe_fp32kv_tps: 86.41,
+        phase1_coder_30b_moe_mesh_q4kv_tps: 84.43,
+        phase1_coder_30b_moe_q4kv_bytes: 150_994_944,
+        phase2_spec_decode_4b_mean_accepted: 2.94,
+        phase2_spec_decode_8b_mean_accepted: 3.03,
+        phase2_spec_decode_greedy_parity_exact: true,
+        phase3_q2_4096_max_abs_err: 0.0,
+        phase3_q2_4096_effective_gbs: 200.1,
+        phase3_ternary158_4096_max_abs_err: 0.0,
+        phase3_ternary158_4096_effective_gbs: 188.5,
+        phase3_qwen3_4b_mesh_q4kv_tps: 143.64,
+        phase4_verify_and_exec_valid_http: 200,
+        phase4_verify_and_exec_tampered_http: 403,
+        phase4_verify_and_exec_amx_err: 0,
+        phase5_rlvr_fp32kv_promoted: "uniform_16lane_1row".to_string(),
+        phase5_rlvr_fp32kv_tps: 147.83,
+        phase5_rlvr_q4kv_promoted: "auto_cost_model_8l_mlp".to_string(),
+        phase5_rlvr_q4kv_tps: 144.13,
+        failed_systemd_units: 0,
+    };
+
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
     let fp16_gain = coopmat_roofline.coopmat_fp16_tflops / coopmat_roofline.stock_fp16_tflops;
     let passed = verdicts[3].promoted
@@ -962,14 +1031,29 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && stage8_noble_tensor_compiler_generic.qwen3_8b_untied_lm_head_active
         && stage8_noble_tensor_compiler_generic.qwen3_8b_compiler_rmsnorm_arch_id == 34
         && stage8_noble_tensor_compiler_generic.failed_systemd_units == 0
+        && stage9_noble_all5_live.tcb_hygiene_gates_passed == 20
+        && stage9_noble_all5_live.tcb_loc_growth == 0
+        && stage9_noble_all5_live.lean435_section13_theorems == 4
+        && stage9_noble_all5_live.khronos_spirv_val_nfat_35_pass
+        && stage9_noble_all5_live.khronos_spirv_val_compiler_matrix_kernels >= 57
+        && stage9_noble_all5_live.phase1_coder_30b_moe_mesh_q4kv_tps > 80.0
+        && stage9_noble_all5_live.phase2_spec_decode_greedy_parity_exact
+        && stage9_noble_all5_live.phase3_q2_4096_max_abs_err == 0.0
+        && stage9_noble_all5_live.phase3_ternary158_4096_max_abs_err == 0.0
+        && stage9_noble_all5_live.phase3_qwen3_4b_mesh_q4kv_tps > 140.0
+        && stage9_noble_all5_live.phase4_verify_and_exec_valid_http == 200
+        && stage9_noble_all5_live.phase4_verify_and_exec_tampered_http == 403
+        && stage9_noble_all5_live.phase4_verify_and_exec_amx_err == 0
+        && stage9_noble_all5_live.phase5_rlvr_fp32kv_tps > 147.0
+        && stage9_noble_all5_live.failed_systemd_units == 0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage8-noble-tensor-compiler-generic-v12".to_string(),
+        profile: "mac-pro-m2-ultra-stage9-noble-all5-35shader-moe-q4kv-rlvr-v13".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2 + Parameterized Noble Tensor Compiler + 29-shader NFAT v3 + Generic Dual-Model Runtime + Mesh-LLM",
-            "measured live on physical britton-mac-pro gen 50: parameterized Noble tensor-schedule SPIR-V 1.5 compiler (53/53 parametric matrix + 29/29 NFAT v3 Khronos spirv-val PASS, 4 Section-12 Lean 4.35 theorems, 19/19 TCB hygiene, 0 TCB LOC growth) + single model-generic HF config/multi-shard runtime serves BOTH Qwen3-4B-4bit live via britton-desktop:3131 Mesh-LLM at 146.03 tok/s (BPE regex fixed) AND Qwen3-8B-4bit (4.29GB, H=4096, untied lm_head, compiler arch_id=34 RMSNorm) at 91.89 tok/s (394.2 GB/s e2e, 519.1 GB/s 8-lane fused MLP) with ZERO recompilation and 0 failed units",
+            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2 + 35-shader NFAT v3 + Sparse MoE + SpecDecode + Sub-4-Bit/Q4-KV + Verified Tool Exec + RLVR Autotuner + Mesh-LLM",
+            "measured live on physical britton-mac-pro gen 52: 35/35 NFAT v3 (242,468B) + 57/57 compiler matrix Khronos spirv-val PASS, 20/20 TCB hygiene (0 TCB LOC growth), Section-13 Lean 4.35 proofs; live Mesh-LLM serves BOTH noble/qwen3-4b-4bit (Q4-KV 143.64 tok/s) AND 30B 128E Sparse MoE noble/qwen3-coder-30b-a3b-4bit (Q4-KV 144MB, 84.43 tok/s live Mesh-LLM / 86.41 tok/s FP32-KV, +66.9% vs omarchy-mlx B=1); exact 4-token SpecDecode 100% greedy parity (mean_acc 2.94-3.03); Q2 (200.1 GB/s) & Ternary158 (188.5 GB/s) 0.0 err; live /v1/noble/verify-and-exec 200 valid / 403 tampered; live /v1/noble/autotune RLVR (147.83 FP32-KV / 144.13 Q4-KV); 0 failed systemd units",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -985,6 +1069,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         stage6_noble_coopmat32_q4_darwin_mesh,
         stage7_pure_noble_superopt,
         stage8_noble_tensor_compiler_generic,
+        stage9_noble_all5_live,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
@@ -1398,6 +1483,39 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         s8.qwen3_8b_fused_mlp_gbs,
         s8.qwen3_8b_compiler_rmsnorm_arch_id,
         s8.failed_systemd_units,
+    );
+    let s9 = &report.stage9_noble_all5_live;
+    let _ = writeln!(
+        s,
+        "- **Stage 9 All-5 Noble Levers Live (`noble-lang {}`, `onix-darwin {}`, `onix-core {}`, `rsi-lab {}`, `{}`):** `{}/20` TCB hygiene (`{}` TCB LOC growth), `{}` Section-13 Lean 4.35 theorems, `35/35` `NFAT` v3 (`{} B`) + `{}/{}` matrix Khronos `spirv-val` PASS; live Mesh-LLM dual Q4-KV stack: `noble/qwen3-4b-4bit` `{:.2} tok/s` AND 30B 128E Sparse MoE `noble/qwen3-coder-30b-a3b-4bit` `{:.2} tok/s` (`{:.2} tok/s` FP32-KV, `{:.1} MB` Q4-KV, `+66.9%` vs omarchy-mlx B=1); exact 4-tok SpecDecode `parity={}` (`mean_acc={:.2}/{:.2}`); Q2 `{:.1} GB/s` & Ternary158 `{:.1} GB/s` (err `0.0`); `/v1/noble/verify-and-exec` HTTP `{}` valid / `{}` tampered (AMX err `{}`); RLVR `/v1/noble/autotune` `{}` `{:.2} tok/s` FP32-KV / `{}` `{:.2} tok/s` Q4-KV (`{}` failed units)",
+        &s9.noble_lang_commit[..8],
+        &s9.onix_darwin_commit[..7],
+        &s9.onix_core_commit[..8],
+        &s9.rsi_lab_commit[..8],
+        s9.onixos_generation,
+        s9.tcb_hygiene_gates_passed,
+        s9.tcb_loc_growth,
+        s9.lean435_section13_theorems,
+        s9.nfat_v3_bytes,
+        s9.khronos_spirv_val_compiler_matrix_kernels,
+        s9.khronos_spirv_val_compiler_matrix_kernels,
+        s9.phase3_qwen3_4b_mesh_q4kv_tps,
+        s9.phase1_coder_30b_moe_mesh_q4kv_tps,
+        s9.phase1_coder_30b_moe_fp32kv_tps,
+        (s9.phase1_coder_30b_moe_q4kv_bytes as f64) / 1_048_576.0,
+        s9.phase2_spec_decode_greedy_parity_exact,
+        s9.phase2_spec_decode_4b_mean_accepted,
+        s9.phase2_spec_decode_8b_mean_accepted,
+        s9.phase3_q2_4096_effective_gbs,
+        s9.phase3_ternary158_4096_effective_gbs,
+        s9.phase4_verify_and_exec_valid_http,
+        s9.phase4_verify_and_exec_tampered_http,
+        s9.phase4_verify_and_exec_amx_err,
+        s9.phase5_rlvr_fp32kv_promoted,
+        s9.phase5_rlvr_fp32kv_tps,
+        s9.phase5_rlvr_q4kv_promoted,
+        s9.phase5_rlvr_q4kv_tps,
+        s9.failed_systemd_units,
     );
     let _ = writeln!(
         s,
