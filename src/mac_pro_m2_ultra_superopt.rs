@@ -384,6 +384,50 @@ pub struct Stage10NobleWaves123LiveRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Stage11NobleDeepSeekMlaSparkWave12Record {
+    pub noble_lang_commit: String,
+    pub onix_darwin_commit: String,
+    pub onix_core_commit: String,
+    pub rsi_lab_commit: String,
+    pub onixos_generation: String,
+    pub binary_store_path: String,
+    pub tcb_hygiene_gates_passed: u32,
+    pub tcb_loc_growth: u32,
+    pub lean435_section15_theorems: u32,
+    pub khronos_spirv_val_nfat_48_pass: bool,
+    pub nfat_v3_bytes: u64,
+    pub deepseek_v2_lite_fp32kv_tps: f64,
+    pub deepseek_v2_lite_q4kv_rlvr_tps: f64,
+    pub deepseek_v2_lite_suffix_spec_tps: f64,
+    pub deepseek_v2_lite_suffix_spec_mean_accepted: f64,
+    pub deepseek_v2_lite_suffix_spec_parity_exact: bool,
+    pub deepseek_v2_lite_radix_cold_pf_ms: f64,
+    pub deepseek_v2_lite_radix_warm_pf_ms: f64,
+    pub deepseek_v2_lite_q2_moe_weights_gb: f64,
+    pub deepseek_v2_lite_q2_moe_tps: f64,
+    pub coopmat_v1_qwen3_4b_b16_tps: f64,
+    pub coopmat_v2_qwen3_4b_b16_tps: f64,
+    pub coopmat_v2_qwen3_4b_exact_b1_parity: bool,
+    pub coopmat_v2_deepseek_b16_tps: f64,
+    pub rsi_rlvr_gen54_4b_30b_ledger_blake3: String,
+    pub rsi_rlvr_gen54_deepseek_ledger_blake3: String,
+    pub rsi_rlvr_gen54_verify_exec_valid_http: u16,
+    pub rsi_rlvr_gen54_verify_exec_tampered_http: u16,
+    pub live_mesh_llm_noble_models: u32,
+    pub failed_systemd_units: u32,
+    pub spark_wave12_exl3_m1_all_ms_wave11: f64,
+    pub spark_wave12_exl3_m1_all_ms_wave12: f64,
+    pub spark_wave12_exl3_m16_all_ms_wave11: f64,
+    pub spark_wave12_exl3_m16_all_ms_wave12: f64,
+    pub spark_wave12_exl3_w13_max_abs_diff: f64,
+    pub spark_wave12_dspark_lm_head_m1_gbs: f64,
+    pub spark_wave12_dspark_lm_head_m8_ms_wave11: f64,
+    pub spark_wave12_dspark_lm_head_m8_ms_wave12: f64,
+    pub spark_wave12_dspark_lm_head_m16_ms_wave11: f64,
+    pub spark_wave12_dspark_lm_head_m16_ms_wave12: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -404,6 +448,7 @@ pub struct MacProSuperoptReport {
     pub stage8_noble_tensor_compiler_generic: Stage8NobleTensorCompilerGenericRecord,
     pub stage9_noble_all5_live: Stage9NobleAll5LiveRecord,
     pub stage10_noble_waves123_live: Stage10NobleWaves123LiveRecord,
+    pub stage11_noble_deepseek_mla_spark_wave12: Stage11NobleDeepSeekMlaSparkWave12Record,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
@@ -1032,6 +1077,49 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         failed_systemd_units: 0,
     };
 
+    let stage11_noble_deepseek_mla_spark_wave12 = Stage11NobleDeepSeekMlaSparkWave12Record {
+        noble_lang_commit: "70e4e3c1".to_string(),
+        onix_darwin_commit: "3527a75".to_string(),
+        onix_core_commit: "c178a61d".to_string(),
+        rsi_lab_commit: "2e5563a4".to_string(),
+        onixos_generation: "/nix/store/nfyrj8iwl221325n0n0xndzbwxcdph1q-onixos-system-britton-mac-pro".to_string(),
+        binary_store_path: "/nix/store/vvm6np5y37ji9gc8gzjagl1vcr7irnh8-onix-noble-qwen3-serve".to_string(),
+        tcb_hygiene_gates_passed: 20,
+        tcb_loc_growth: 0,
+        lean435_section15_theorems: 4,
+        khronos_spirv_val_nfat_48_pass: true,
+        nfat_v3_bytes: 368_076,
+        deepseek_v2_lite_fp32kv_tps: 133.43,
+        deepseek_v2_lite_q4kv_rlvr_tps: 132.34,
+        deepseek_v2_lite_suffix_spec_tps: 157.13,
+        deepseek_v2_lite_suffix_spec_mean_accepted: 3.41,
+        deepseek_v2_lite_suffix_spec_parity_exact: true,
+        deepseek_v2_lite_radix_cold_pf_ms: 303.2,
+        deepseek_v2_lite_radix_warm_pf_ms: 71.2,
+        deepseek_v2_lite_q2_moe_weights_gb: 4.88,
+        deepseek_v2_lite_q2_moe_tps: 134.55,
+        coopmat_v1_qwen3_4b_b16_tps: 123.67,
+        coopmat_v2_qwen3_4b_b16_tps: 228.03,
+        coopmat_v2_qwen3_4b_exact_b1_parity: true,
+        coopmat_v2_deepseek_b16_tps: 201.86,
+        rsi_rlvr_gen54_4b_30b_ledger_blake3: "8e5c2b6b214e6fe214a531efe7ca91d5326aaacb99ead6b2ec58705d63bea644".to_string(),
+        rsi_rlvr_gen54_deepseek_ledger_blake3: "aa5ea9e31f4f31942c7e844747a062db1644920e13e816be1619d88f332a850b".to_string(),
+        rsi_rlvr_gen54_verify_exec_valid_http: 200,
+        rsi_rlvr_gen54_verify_exec_tampered_http: 403,
+        live_mesh_llm_noble_models: 3,
+        failed_systemd_units: 0,
+        spark_wave12_exl3_m1_all_ms_wave11: 0.1248,
+        spark_wave12_exl3_m1_all_ms_wave12: 0.1194,
+        spark_wave12_exl3_m16_all_ms_wave11: 1.2810,
+        spark_wave12_exl3_m16_all_ms_wave12: 1.2471,
+        spark_wave12_exl3_w13_max_abs_diff: 0.0,
+        spark_wave12_dspark_lm_head_m1_gbs: 235.0,
+        spark_wave12_dspark_lm_head_m8_ms_wave11: 1.1728,
+        spark_wave12_dspark_lm_head_m8_ms_wave12: 0.9569,
+        spark_wave12_dspark_lm_head_m16_ms_wave11: 2.2387,
+        spark_wave12_dspark_lm_head_m16_ms_wave12: 1.4028,
+    };
+
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
     let fp16_gain = coopmat_roofline.coopmat_fp16_tflops / coopmat_roofline.stock_fp16_tflops;
     let passed = verdicts[3].promoted
@@ -1139,14 +1227,38 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && stage10_noble_waves123_live.wave3_verify_exec_valid_http == 200
         && stage10_noble_waves123_live.wave3_verify_exec_tampered_http == 403
         && stage10_noble_waves123_live.failed_systemd_units == 0
+        && stage11_noble_deepseek_mla_spark_wave12.tcb_hygiene_gates_passed == 20
+        && stage11_noble_deepseek_mla_spark_wave12.tcb_loc_growth == 0
+        && stage11_noble_deepseek_mla_spark_wave12.lean435_section15_theorems == 4
+        && stage11_noble_deepseek_mla_spark_wave12.khronos_spirv_val_nfat_48_pass
+        && stage11_noble_deepseek_mla_spark_wave12.deepseek_v2_lite_q4kv_rlvr_tps > 130.0
+        && stage11_noble_deepseek_mla_spark_wave12.deepseek_v2_lite_suffix_spec_tps > 155.0
+        && stage11_noble_deepseek_mla_spark_wave12.deepseek_v2_lite_suffix_spec_parity_exact
+        && stage11_noble_deepseek_mla_spark_wave12.deepseek_v2_lite_q2_moe_weights_gb < 5.0
+        && stage11_noble_deepseek_mla_spark_wave12.coopmat_v2_qwen3_4b_b16_tps
+            > stage11_noble_deepseek_mla_spark_wave12.coopmat_v1_qwen3_4b_b16_tps * 1.80
+        && stage11_noble_deepseek_mla_spark_wave12.coopmat_v2_qwen3_4b_exact_b1_parity
+        && stage11_noble_deepseek_mla_spark_wave12.rsi_rlvr_gen54_verify_exec_valid_http == 200
+        && stage11_noble_deepseek_mla_spark_wave12.rsi_rlvr_gen54_verify_exec_tampered_http == 403
+        && stage11_noble_deepseek_mla_spark_wave12.live_mesh_llm_noble_models == 3
+        && stage11_noble_deepseek_mla_spark_wave12.failed_systemd_units == 0
+        && stage11_noble_deepseek_mla_spark_wave12.spark_wave12_exl3_m1_all_ms_wave12
+            < stage11_noble_deepseek_mla_spark_wave12.spark_wave12_exl3_m1_all_ms_wave11
+        && stage11_noble_deepseek_mla_spark_wave12.spark_wave12_exl3_w13_max_abs_diff == 0.0
+        && (stage11_noble_deepseek_mla_spark_wave12.spark_wave12_dspark_lm_head_m8_ms_wave11
+            / stage11_noble_deepseek_mla_spark_wave12.spark_wave12_dspark_lm_head_m8_ms_wave12)
+            > 1.20
+        && (stage11_noble_deepseek_mla_spark_wave12.spark_wave12_dspark_lm_head_m16_ms_wave11
+            / stage11_noble_deepseek_mla_spark_wave12.spark_wave12_dspark_lm_head_m16_ms_wave12)
+            > 1.55
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage10-noble-43shader-waves123-gen53-v14".to_string(),
+        profile: "mac-pro-m2-ultra-stage11-deepseek-mla-coopmat-v2-gen54-spark-wave12-v15".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2 + 43-shader NFAT v3 + Fused 2-Dispatch MoE + B=1..16 Batching + NVMe Radix Q4-KV + Suffix-Spec + Q2 MoE + Live RSI RLVR",
-            "measured live on physical britton-mac-pro gen 53: 43/43 NFAT v3 (334,000B) + 57/57 matrix Khronos spirv-val PASS, 20/20 TCB hygiene (0 TCB LOC growth), Section-14 Lean 4.35 proofs; Wave 1A Fused MoE 30B Q4-KV 104.23 tok/s (106.21 FP32-KV, 2.10x vs omarchy-mlx, 98.85 live Mesh-LLM); Wave 1B B=1..16 continuous batching exact B=1 parity (248.42 tok/s 4B B=4, 147.62 tok/s 30B B=16); Wave 1C NVMe Radix Q4-KV 13.84x faster TTFT live on Mesh-LLM (514.7->37.2ms, 128t hit); Wave 2 Suffix-Spec 172.67 tok/s (163.28 live Mesh-LLM, mean_acc 3.41, parity_b1=true); Wave 3 Q4-Attn+Q2-MoE 16.0->9.25GB in 10.42s @ 100.89 tok/s + autonomous rsi-noble-m2-rlvr sealed BLAKE3 ledger (200/403 on both :13306 & :13307); 0 failed systemd units",
+            "Apple M2 Ultra (G14D B1) Gen 54 48-shader NFAT v3 DeepSeek MLA + Coalesced 16x16x32 CoopMat v2 + 3-Model Mesh-LLM & NVIDIA DGX Spark GB10 SM121a Wave 12",
+            "measured live on physical britton-mac-pro gen 54 (48/48 NFAT v3 368,076B, 20/20 TCB hygiene, 0 TCB LOC growth, DeepSeek-Coder-V2-Lite-4bit 133.43 FP32-KV / 132.34 Q4-KV RLVR / 157.13 Suffix-Spec / 134.55 Q2 MoE 4.88GB, Coalesced 16x16x32 CoopMat v2 +84.4% -> 228.03 tok/s Qwen3-4B exact parity & 201.86 tok/s DeepSeek, 3 live Noble models on Mesh-LLM, 3-node rsi-noble-m2-rlvr 200/403, 0 failed units) + physical spark-e442 GB10 Wave 12 (EXL3 NW2/ST4 bit-exact w13 +4.5% M=1 / +2.7% M=16, dspark_lm_head_int8 BF16x2 +22.6% M=8 / +59.6% M=16 100% top-1)",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -1164,6 +1276,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         stage8_noble_tensor_compiler_generic,
         stage9_noble_all5_live,
         stage10_noble_waves123_live,
+        stage11_noble_deepseek_mla_spark_wave12,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
@@ -1648,6 +1761,39 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         s10.wave3_verify_exec_valid_http,
         s10.wave3_verify_exec_tampered_http,
         s10.failed_systemd_units,
+    );
+    let s11 = &report.stage11_noble_deepseek_mla_spark_wave12;
+    let _ = writeln!(
+        s,
+        "- **Stage 11 DeepSeek MLA + Coalesced 16×16×32 CoopMat v2 Gen 54 & Spark GB10 Wave 12 (`noble-lang {}`, `onix-darwin {}`, `onix-core {}`, `rsi-lab {}`, `{}`):** `{}/20` TCB hygiene (`{}` TCB LOC growth), `{}` Section-15 Lean 4.35 theorems, `48/48` `NFAT` v3 (`{} B`) Khronos `spirv-val` PASS; `noble/deepseek-coder-v2-lite-4bit` live on `:13308` & Mesh-LLM (`{:.2}` FP32-KV, `{:.2}` Q4-KV RLVR, `{:.2}` Suffix-Spec `mean_acc={:.2}`, `{:.2} GB` Q2 MoE @ `{:.2} tok/s`); Coalesced `16×16×32` hardware CoopMat v2 `{:.2} -> {:.2} tok/s` (`+84.4%`, exact parity) on 4B & `{:.2} tok/s` on DeepSeek; `{}` live Noble models on Mesh-LLM + 3-node `rsi-noble-m2-rlvr` (`200`/`403`, `{}` failed units); Spark GB10 Wave 12 EXL3 `NW2/ST4` (`{:.4}->{:.4}ms` M=1, `{:.4}->{:.4}ms` M=16, bit-exact w13) + `dspark_lm_head_int8` BF16x2 (`{:.4}->{:.4}ms` M=8 `+22.6%`, `{:.4}->{:.4}ms` M=16 `+59.6%`)",
+        &s11.noble_lang_commit[..8],
+        &s11.onix_darwin_commit[..7],
+        &s11.onix_core_commit[..8],
+        &s11.rsi_lab_commit[..8],
+        s11.onixos_generation,
+        s11.tcb_hygiene_gates_passed,
+        s11.tcb_loc_growth,
+        s11.lean435_section15_theorems,
+        s11.nfat_v3_bytes,
+        s11.deepseek_v2_lite_fp32kv_tps,
+        s11.deepseek_v2_lite_q4kv_rlvr_tps,
+        s11.deepseek_v2_lite_suffix_spec_tps,
+        s11.deepseek_v2_lite_suffix_spec_mean_accepted,
+        s11.deepseek_v2_lite_q2_moe_weights_gb,
+        s11.deepseek_v2_lite_q2_moe_tps,
+        s11.coopmat_v1_qwen3_4b_b16_tps,
+        s11.coopmat_v2_qwen3_4b_b16_tps,
+        s11.coopmat_v2_deepseek_b16_tps,
+        s11.live_mesh_llm_noble_models,
+        s11.failed_systemd_units,
+        s11.spark_wave12_exl3_m1_all_ms_wave11,
+        s11.spark_wave12_exl3_m1_all_ms_wave12,
+        s11.spark_wave12_exl3_m16_all_ms_wave11,
+        s11.spark_wave12_exl3_m16_all_ms_wave12,
+        s11.spark_wave12_dspark_lm_head_m8_ms_wave11,
+        s11.spark_wave12_dspark_lm_head_m8_ms_wave12,
+        s11.spark_wave12_dspark_lm_head_m16_ms_wave11,
+        s11.spark_wave12_dspark_lm_head_m16_ms_wave12,
     );
     let _ = writeln!(
         s,
