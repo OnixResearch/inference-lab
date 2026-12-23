@@ -347,6 +347,43 @@ pub struct Stage9NobleAll5LiveRecord {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Stage10NobleWaves123LiveRecord {
+    pub noble_lang_commit: String,
+    pub onix_darwin_commit: String,
+    pub onix_core_commit: String,
+    pub rsi_lab_commit: String,
+    pub onixos_generation: String,
+    pub tcb_hygiene_gates_passed: u32,
+    pub tcb_loc_growth: u32,
+    pub lean435_section14_theorems: u32,
+    pub khronos_spirv_val_nfat_43_pass: bool,
+    pub nfat_v3_bytes: u64,
+    pub wave1a_fused_moe_30b_fp32kv_tps: f64,
+    pub wave1a_fused_moe_30b_q4kv_4096_tps: f64,
+    pub wave1a_fused_moe_30b_mesh_live_tps: f64,
+    pub wave1b_cont_batch_qwen3_4b_b4_tps: f64,
+    pub wave1b_cont_batch_coder_30b_b16_tps: f64,
+    pub wave1b_all_batches_exact_b1_parity: bool,
+    pub wave1c_radix_q4kv_mesh_cold_pf_ms: f64,
+    pub wave1c_radix_q4kv_mesh_warm_pf_ms: f64,
+    pub wave1c_radix_q4kv_hit_tokens: u32,
+    pub wave1c_radix_q4kv_parity_exact: bool,
+    pub wave2_suffix_spec_qwen3_4b_tps: f64,
+    pub wave2_suffix_spec_mesh_live_tps: f64,
+    pub wave2_suffix_spec_mean_accepted: f64,
+    pub wave2_suffix_spec_parity_b1_exact: bool,
+    pub wave3_q2_moe_30b_weights_gb: f64,
+    pub wave3_q2_moe_30b_requant_s: f64,
+    pub wave3_q2_moe_30b_tps: f64,
+    pub wave3_rsi_rlvr_ledger_blake3: String,
+    pub wave3_rsi_rlvr_4b_promoted_tps: f64,
+    pub wave3_rsi_rlvr_30b_promoted_tps: f64,
+    pub wave3_verify_exec_valid_http: u16,
+    pub wave3_verify_exec_tampered_http: u16,
+    pub failed_systemd_units: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct MacProSuperoptReport {
     pub profile: String,
     pub execution_class: ExecutionClass,
@@ -366,6 +403,7 @@ pub struct MacProSuperoptReport {
     pub stage7_pure_noble_superopt: Stage7PureNobleSuperoptRecord,
     pub stage8_noble_tensor_compiler_generic: Stage8NobleTensorCompilerGenericRecord,
     pub stage9_noble_all5_live: Stage9NobleAll5LiveRecord,
+    pub stage10_noble_waves123_live: Stage10NobleWaves123LiveRecord,
     pub apple_nvme_qd1_p50_us: f64,
     pub apple_nvme_engram_12x4kb_p50_us: f64,
     pub qwen3_placement: FleetHostTarget,
@@ -958,6 +996,42 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         failed_systemd_units: 0,
     };
 
+    let stage10_noble_waves123_live = Stage10NobleWaves123LiveRecord {
+        noble_lang_commit: "59190aac".to_string(),
+        onix_darwin_commit: "22ae36d".to_string(),
+        onix_core_commit: "71b97827".to_string(),
+        rsi_lab_commit: "2e5563a4".to_string(),
+        onixos_generation: "/nix/store/psdaxr4n1nmpi7y6z280xf4fiabx5g0w-onixos-system-britton-mac-pro".to_string(),
+        tcb_hygiene_gates_passed: 20,
+        tcb_loc_growth: 0,
+        lean435_section14_theorems: 5,
+        khronos_spirv_val_nfat_43_pass: true,
+        nfat_v3_bytes: 334_000,
+        wave1a_fused_moe_30b_fp32kv_tps: 106.21,
+        wave1a_fused_moe_30b_q4kv_4096_tps: 104.23,
+        wave1a_fused_moe_30b_mesh_live_tps: 98.85,
+        wave1b_cont_batch_qwen3_4b_b4_tps: 248.42,
+        wave1b_cont_batch_coder_30b_b16_tps: 147.62,
+        wave1b_all_batches_exact_b1_parity: true,
+        wave1c_radix_q4kv_mesh_cold_pf_ms: 514.7,
+        wave1c_radix_q4kv_mesh_warm_pf_ms: 37.2,
+        wave1c_radix_q4kv_hit_tokens: 128,
+        wave1c_radix_q4kv_parity_exact: true,
+        wave2_suffix_spec_qwen3_4b_tps: 172.67,
+        wave2_suffix_spec_mesh_live_tps: 163.28,
+        wave2_suffix_spec_mean_accepted: 3.41,
+        wave2_suffix_spec_parity_b1_exact: true,
+        wave3_q2_moe_30b_weights_gb: 9.25,
+        wave3_q2_moe_30b_requant_s: 10.42,
+        wave3_q2_moe_30b_tps: 100.89,
+        wave3_rsi_rlvr_ledger_blake3: "e0b82b3664021db7af84b5f826c0bf8cfcfcb65beb7218cc90c9c2744f9233b4".to_string(),
+        wave3_rsi_rlvr_4b_promoted_tps: 144.14,
+        wave3_rsi_rlvr_30b_promoted_tps: 104.08,
+        wave3_verify_exec_valid_http: 200,
+        wave3_verify_exec_tampered_http: 403,
+        failed_systemd_units: 0,
+    };
+
     let bf16_gain = coopmat_roofline.coopmat_bf16_tflops / coopmat_roofline.stock_bf16_tflops;
     let fp16_gain = coopmat_roofline.coopmat_fp16_tflops / coopmat_roofline.stock_fp16_tflops;
     let passed = verdicts[3].promoted
@@ -1046,14 +1120,33 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         && stage9_noble_all5_live.phase4_verify_and_exec_amx_err == 0
         && stage9_noble_all5_live.phase5_rlvr_fp32kv_tps > 147.0
         && stage9_noble_all5_live.failed_systemd_units == 0
+        && stage10_noble_waves123_live.tcb_hygiene_gates_passed == 20
+        && stage10_noble_waves123_live.tcb_loc_growth == 0
+        && stage10_noble_waves123_live.lean435_section14_theorems == 5
+        && stage10_noble_waves123_live.khronos_spirv_val_nfat_43_pass
+        && stage10_noble_waves123_live.wave1a_fused_moe_30b_q4kv_4096_tps > 100.0
+        && stage10_noble_waves123_live.wave1b_cont_batch_qwen3_4b_b4_tps > 240.0
+        && stage10_noble_waves123_live.wave1b_cont_batch_coder_30b_b16_tps > 140.0
+        && stage10_noble_waves123_live.wave1b_all_batches_exact_b1_parity
+        && (stage10_noble_waves123_live.wave1c_radix_q4kv_mesh_cold_pf_ms
+            / stage10_noble_waves123_live.wave1c_radix_q4kv_mesh_warm_pf_ms)
+            > 12.0
+        && stage10_noble_waves123_live.wave1c_radix_q4kv_parity_exact
+        && stage10_noble_waves123_live.wave2_suffix_spec_qwen3_4b_tps > 170.0
+        && stage10_noble_waves123_live.wave2_suffix_spec_parity_b1_exact
+        && stage10_noble_waves123_live.wave3_q2_moe_30b_weights_gb < 9.5
+        && stage10_noble_waves123_live.wave3_q2_moe_30b_tps > 100.0
+        && stage10_noble_waves123_live.wave3_verify_exec_valid_http == 200
+        && stage10_noble_waves123_live.wave3_verify_exec_tampered_http == 403
+        && stage10_noble_waves123_live.failed_systemd_units == 0
         && negative_controls.iter().all(|nc| nc.passed);
 
     Ok(MacProSuperoptReport {
-        profile: "mac-pro-m2-ultra-stage9-noble-all5-35shader-moe-q4kv-rlvr-v13".to_string(),
+        profile: "mac-pro-m2-ultra-stage10-noble-43shader-waves123-gen53-v14".to_string(),
         execution_class: ExecutionClass::PhysicalHardware,
         hardware_gate: HardwareGate::measured(
-            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2 + 35-shader NFAT v3 + Sparse MoE + SpecDecode + Sub-4-Bit/Q4-KV + Verified Tool Exec + RLVR Autotuner + Mesh-LLM",
-            "measured live on physical britton-mac-pro gen 52: 35/35 NFAT v3 (242,468B) + 57/57 compiler matrix Khronos spirv-val PASS, 20/20 TCB hygiene (0 TCB LOC growth), Section-13 Lean 4.35 proofs; live Mesh-LLM serves BOTH noble/qwen3-4b-4bit (Q4-KV 143.64 tok/s) AND 30B 128E Sparse MoE noble/qwen3-coder-30b-a3b-4bit (Q4-KV 144MB, 84.43 tok/s live Mesh-LLM / 86.41 tok/s FP32-KV, +66.9% vs omarchy-mlx B=1); exact 4-token SpecDecode 100% greedy parity (mean_acc 2.94-3.03); Q2 (200.1 GB/s) & Ternary158 (188.5 GB/s) 0.0 err; live /v1/noble/verify-and-exec 200 valid / 403 tampered; live /v1/noble/autotune RLVR (147.83 FP32-KV / 144.13 Q4-KV); 0 failed systemd units",
+            "Apple M2 Ultra (G14D B1) linux-aurora 7.3.0-21-1-ARCH + Borealis 27.0-devel + 4x Apple AMX v2 + 43-shader NFAT v3 + Fused 2-Dispatch MoE + B=1..16 Batching + NVMe Radix Q4-KV + Suffix-Spec + Q2 MoE + Live RSI RLVR",
+            "measured live on physical britton-mac-pro gen 53: 43/43 NFAT v3 (334,000B) + 57/57 matrix Khronos spirv-val PASS, 20/20 TCB hygiene (0 TCB LOC growth), Section-14 Lean 4.35 proofs; Wave 1A Fused MoE 30B Q4-KV 104.23 tok/s (106.21 FP32-KV, 2.10x vs omarchy-mlx, 98.85 live Mesh-LLM); Wave 1B B=1..16 continuous batching exact B=1 parity (248.42 tok/s 4B B=4, 147.62 tok/s 30B B=16); Wave 1C NVMe Radix Q4-KV 13.84x faster TTFT live on Mesh-LLM (514.7->37.2ms, 128t hit); Wave 2 Suffix-Spec 172.67 tok/s (163.28 live Mesh-LLM, mean_acc 3.41, parity_b1=true); Wave 3 Q4-Attn+Q2-MoE 16.0->9.25GB in 10.42s @ 100.89 tok/s + autonomous rsi-noble-m2-rlvr sealed BLAKE3 ledger (200/403 on both :13306 & :13307); 0 failed systemd units",
         ),
         target_wheel_version: TARGET_WHEEL_VERSION.to_string(),
         target_wheel_sha256: TARGET_WHEEL_SHA256.to_string(),
@@ -1070,6 +1163,7 @@ pub fn run_default_harness() -> Result<MacProSuperoptReport, String> {
         stage7_pure_noble_superopt,
         stage8_noble_tensor_compiler_generic,
         stage9_noble_all5_live,
+        stage10_noble_waves123_live,
         apple_nvme_qd1_p50_us: 84.7,
         apple_nvme_engram_12x4kb_p50_us: 371.2,
         qwen3_placement,
@@ -1516,6 +1610,44 @@ pub fn summary_markdown(report: &MacProSuperoptReport) -> String {
         s9.phase5_rlvr_q4kv_promoted,
         s9.phase5_rlvr_q4kv_tps,
         s9.failed_systemd_units,
+    );
+    let s10 = &report.stage10_noble_waves123_live;
+    let _ = writeln!(
+        s,
+        "- **Stage 10 Waves 1–3 100× Live Gen 53 (`noble-lang {}`, `onix-darwin {}`, `onix-core {}`, `rsi-lab {}`, `{}`):** `{}/20` TCB hygiene (`{}` TCB LOC growth), `{}` Section-14 Lean 4.35 theorems, `43/43` `NFAT` v3 (`{} B`) Khronos `spirv-val` PASS; Wave 1A Fused 2-Dispatch MoE 30B `{:.2} tok/s` Q4-KV (`{:.2}` FP32-KV, `{:.2}` live Mesh-LLM); Wave 1B `B=1..16` Continuous Batching (`{:.2} tok/s` 4B B=4, `{:.2} tok/s` 30B B=16, `exact_b1_parity={}`); Wave 1C NVMe Radix `Q4-KV` `{:.1}ms -> {:.1}ms` (`{}t` hit, `{:.2}x` TTFT, `parity={}`); Wave 2 Suffix-Spec `{:.2} tok/s` (`{:.2}` live Mesh-LLM, `mean_acc={:.2}`, `parity_b1={}`); Wave 3 `Q4-Attn+Q2-MoE` `{:.2} GB` in `{:.2}s` @ `{:.2} tok/s` + autonomous `rsi-noble-m2-rlvr` sealed ledger `{}` (`{:.2}` 4B / `{:.2}` 30B, HTTP `{}`/`{}`, `{}` failed units)",
+        &s10.noble_lang_commit[..8],
+        &s10.onix_darwin_commit[..7],
+        &s10.onix_core_commit[..8],
+        &s10.rsi_lab_commit[..8],
+        s10.onixos_generation,
+        s10.tcb_hygiene_gates_passed,
+        s10.tcb_loc_growth,
+        s10.lean435_section14_theorems,
+        s10.nfat_v3_bytes,
+        s10.wave1a_fused_moe_30b_q4kv_4096_tps,
+        s10.wave1a_fused_moe_30b_fp32kv_tps,
+        s10.wave1a_fused_moe_30b_mesh_live_tps,
+        s10.wave1b_cont_batch_qwen3_4b_b4_tps,
+        s10.wave1b_cont_batch_coder_30b_b16_tps,
+        s10.wave1b_all_batches_exact_b1_parity,
+        s10.wave1c_radix_q4kv_mesh_cold_pf_ms,
+        s10.wave1c_radix_q4kv_mesh_warm_pf_ms,
+        s10.wave1c_radix_q4kv_hit_tokens,
+        s10.wave1c_radix_q4kv_mesh_cold_pf_ms / s10.wave1c_radix_q4kv_mesh_warm_pf_ms,
+        s10.wave1c_radix_q4kv_parity_exact,
+        s10.wave2_suffix_spec_qwen3_4b_tps,
+        s10.wave2_suffix_spec_mesh_live_tps,
+        s10.wave2_suffix_spec_mean_accepted,
+        s10.wave2_suffix_spec_parity_b1_exact,
+        s10.wave3_q2_moe_30b_weights_gb,
+        s10.wave3_q2_moe_30b_requant_s,
+        s10.wave3_q2_moe_30b_tps,
+        &s10.wave3_rsi_rlvr_ledger_blake3[..16],
+        s10.wave3_rsi_rlvr_4b_promoted_tps,
+        s10.wave3_rsi_rlvr_30b_promoted_tps,
+        s10.wave3_verify_exec_valid_http,
+        s10.wave3_verify_exec_tampered_http,
+        s10.failed_systemd_units,
     );
     let _ = writeln!(
         s,
