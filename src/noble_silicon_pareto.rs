@@ -45,10 +45,10 @@ pub const WAVE22_RWKV7_13B_M2U_B1_TPS: f64 = 39.29;
 pub const WAVE22_RWKV7_13B_M2U_B64_TPS: f64 = 257.35;
 
 pub const WAVE23_NOBLE_LANG_COMMIT: &str = "10170253";
-pub const WAVE23_ONIX_DARWIN_COMMIT: &str = "04b69b2";
-pub const WAVE23_ONIX_CORE_COMMIT: &str = "3b4daf9b";
-pub const WAVE23_ONIXOS_GEN73_PATH: &str =
-    "/nix/store/kajrm39hn2slmhz007zxfp4hxlvsash1-onixos-system-britton-mac-pro";
+pub const WAVE23_ONIX_DARWIN_COMMIT: &str = "f2327ad";
+pub const WAVE23_ONIX_CORE_COMMIT: &str = "e78fbcde";
+pub const WAVE23_ONIXOS_GEN75_PATH: &str =
+    "/nix/store/pa7id99qmgscv5ngbxbpg48c4qk3wc04-onixos-system-britton-mac-pro";
 pub const WAVE23_MANIFEST_BLAKE3: &str =
     "ce35006672cc603772a73e0559621d58417fd1a1a5126c6e093aa504ff971ad1";
 pub const WAVE23_UNIVERSAL_SHADERS_PER_TARGET: u32 = 81;
@@ -56,8 +56,10 @@ pub const WAVE23_TOTAL_UNIVERSAL_SHADERS: u32 = 243;
 pub const WAVE23_CASTORE_ENVELOPES: u32 = 301;
 pub const WAVE23_NEMOTRON_120B_M2U_B1_TPS: f64 = 42.55;
 pub const WAVE23_NEMOTRON_120B_M2U_B16_TPS: f64 = 126.42;
+pub const WAVE23_NEMOTRON_120B_M2U_HTTP_B16_TPS: f64 = 78.89;
 pub const WAVE23_RWKV7_13B_M2U_B1_TPS: f64 = 45.84;
 pub const WAVE23_RWKV7_13B_M2U_B64_TPS: f64 = 267.45;
+pub const WAVE23_RWKV7_13B_M2U_HTTP_B16_TPS: f64 = 108.19;
 pub const WAVE23_DEEPSEEK_V2_LITE_M2U_B32_TPS: f64 = 634.11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
