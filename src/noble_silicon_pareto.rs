@@ -29,6 +29,21 @@ pub const WAVE21_UNIVERSAL_SHADERS_PER_TARGET: u32 = 71;
 pub const WAVE21_TOTAL_UNIVERSAL_SHADERS: u32 = 213;
 pub const WAVE21_CASTORE_ENVELOPES: u32 = 271;
 
+pub const WAVE22_NOBLE_LANG_COMMIT: &str = "8c4c737e";
+pub const WAVE22_ONIX_DARWIN_COMMIT: &str = "7268e3b";
+pub const WAVE22_ONIX_CORE_COMMIT: &str = "ea8d0eb2";
+pub const WAVE22_ONIXOS_GEN72_PATH: &str =
+    "/nix/store/aqx1rv1a4yd4b9bg3dk0fv8gl7z91kn5-onixos-system-britton-mac-pro";
+pub const WAVE22_MANIFEST_BLAKE3: &str =
+    "745829f0315b0a944123d85b0cc0fa1366280d4fac76a6ea62c38a8efbb44bc3";
+pub const WAVE22_UNIVERSAL_SHADERS_PER_TARGET: u32 = 79;
+pub const WAVE22_TOTAL_UNIVERSAL_SHADERS: u32 = 237;
+pub const WAVE22_CASTORE_ENVELOPES: u32 = 295;
+pub const WAVE22_NEMOTRON_120B_M2U_B1_TPS: f64 = 25.82;
+pub const WAVE22_NEMOTRON_120B_M2U_B16_TPS: f64 = 111.46;
+pub const WAVE22_RWKV7_13B_M2U_B1_TPS: f64 = 39.29;
+pub const WAVE22_RWKV7_13B_M2U_B64_TPS: f64 = 257.35;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiliconTarget {
     AppleM2Ultra,
