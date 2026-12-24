@@ -18,6 +18,17 @@ pub const WAVE20_UNIVERSAL_SHADERS_PER_TARGET: u32 = 65;
 pub const WAVE20_TOTAL_UNIVERSAL_SHADERS: u32 = 195;
 pub const WAVE20_CASTORE_ENVELOPES: u32 = 253;
 
+pub const WAVE21_NOBLE_LANG_COMMIT: &str = "e8a66e75";
+pub const WAVE21_ONIX_DARWIN_COMMIT: &str = "2dfd1c7";
+pub const WAVE21_ONIX_CORE_COMMIT: &str = "c98e2caa";
+pub const WAVE21_ONIXOS_GEN69_PATH: &str =
+    "/nix/store/zmda2hhn3hjfq6blmnwl9qsayp12ay6x-onixos-system-britton-mac-pro";
+pub const WAVE21_MANIFEST_BLAKE3: &str =
+    "6db051cc8682663862f9f018016a41be10c231164ee14db443f52a7eea75bf40";
+pub const WAVE21_UNIVERSAL_SHADERS_PER_TARGET: u32 = 71;
+pub const WAVE21_TOTAL_UNIVERSAL_SHADERS: u32 = 213;
+pub const WAVE21_CASTORE_ENVELOPES: u32 = 271;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiliconTarget {
     AppleM2Ultra,
@@ -74,7 +85,7 @@ pub fn select_q4_gemm_kernel(
                     sram_bytes: 0,
                     exact_b1_parity_safe: true,
                 }
-            } else if batch <= 31 {
+            } else if batch <= 48 {
                 KernelChoice {
                     arch_id: 69,
                     name: "noble_coopmat_q4_gemm_b16_32x16x128_v3",
@@ -144,12 +155,11 @@ pub fn select_q4_gemm_kernel(
     }
 }
 
-/// Exact Wave 20 GQA Q4-KV attention selector (`arch 45` Flash8 vs `arch 70` 4-Head GQA).
+/// Exact Wave 21 GQA Q4-KV attention selector (`arch 45` Flash8 vs `arch 70` 4-Head GQA).
+/// Unified across both M2 Ultra and Blackwell GB10 (`batch >= 32 && kv_len >= 512`) so
+/// short/medium-context continuous batches up to `B=64` preserve 100% `exact_b1_parity = true`.
 pub fn select_gqa_q4kv_kernel(target: SiliconTarget, batch: u32, kv_len: u32) -> KernelChoice {
-    let use_4h = match target {
-        SiliconTarget::NvidiaBlackwellGb10 => batch >= 32,
-        SiliconTarget::AppleM2Ultra => batch >= 32 && kv_len >= 512,
-    };
+    let use_4h = batch >= 32 && kv_len >= 512;
     match (target, use_4h) {
         (SiliconTarget::AppleM2Ultra, true) => KernelChoice {
             arch_id: 70,
@@ -322,6 +332,10 @@ mod tests {
             69
         );
         assert_eq!(
+            select_q4_gemm_kernel(SiliconTarget::AppleM2Ultra, 32, false, false).arch_id,
+            69
+        );
+        assert_eq!(
             select_q4_gemm_kernel(SiliconTarget::AppleM2Ultra, 64, false, false).arch_id,
             53
         );
@@ -338,7 +352,7 @@ mod tests {
             2053
         );
 
-        // GQA 4-head crossover: GB10 at batch>=32, M2 Ultra at batch>=32 && kv_len>=512
+        // Unified GQA 4-head crossover: batch>=32 && kv_len>=512 on BOTH M2 Ultra and GB10
         assert_eq!(
             select_gqa_q4kv_kernel(SiliconTarget::AppleM2Ultra, 32, 256).arch_id,
             45
@@ -353,6 +367,10 @@ mod tests {
         );
         assert_eq!(
             select_gqa_q4kv_kernel(SiliconTarget::NvidiaBlackwellGb10, 32, 128).arch_id,
+            2045
+        );
+        assert_eq!(
+            select_gqa_q4kv_kernel(SiliconTarget::NvidiaBlackwellGb10, 32, 512).arch_id,
             2070
         );
     }
