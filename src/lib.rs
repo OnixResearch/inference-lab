@@ -77,6 +77,7 @@ pub mod mtp_decoder;
 pub mod native_recurrent_bench;
 pub mod nemotron_spark;
 pub mod nemotron_ssm_rsi;
+pub mod noble_silicon_pareto;
 pub mod nvfp4_mxfp8;
 pub mod nvme_coalescing;
 pub mod parasite_feature_control;

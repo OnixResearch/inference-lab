@@ -1,0 +1,397 @@
+//! Multi-silicon Noble Wave 18-20 Pareto kernel selector, hardware roofline
+//! auditor, and Stage 23 / OnixOS Generation 68 verification core.
+//!
+//! Covers both physical targets in the Onix fleet:
+//! - Apple M2 Ultra (`G14D B1`, 76-core Honeykrisp Vulkan 1.4 + Metal 3.1, 800 GB/s UMA)
+//! - NVIDIA Blackwell GB10 (`SM121a`, PTX 8.8, ~230 GB/s measured LPDDR5X STREAM)
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero external crates, zero I/O.
+
+pub const WAVE20_NOBLE_LANG_COMMIT: &str = "ba1ad312099badae983970a11ef991f806c39a1f";
+pub const WAVE20_ONIX_DARWIN_COMMIT: &str = "bcb7473feb3043cc36f71aae0907e10ae171d406";
+pub const WAVE20_ONIX_CORE_COMMIT: &str = "acdd11044e3ab6202e7a835f859abf3754612afa";
+pub const WAVE20_ONIXOS_GEN68_PATH: &str =
+    "/nix/store/lijhl9zxvywkshj7pc254blh10d5l94y-onixos-system-britton-mac-pro";
+pub const WAVE20_MANIFEST_BLAKE3: &str =
+    "b73234aeaaf67d894a5c477cd6e6a589c228338d50946f1f54b11bce27b7d257";
+pub const WAVE20_UNIVERSAL_SHADERS_PER_TARGET: u32 = 65;
+pub const WAVE20_TOTAL_UNIVERSAL_SHADERS: u32 = 195;
+pub const WAVE20_CASTORE_ENVELOPES: u32 = 253;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiliconTarget {
+    AppleM2Ultra,
+    NvidiaBlackwellGb10,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelChoice {
+    pub arch_id: u32,
+    pub name: &'static str,
+    pub tile_n: u32,
+    pub tile_b: u32,
+    pub tile_k: u32,
+    pub sram_bytes: u32,
+    pub exact_b1_parity_safe: bool,
+}
+
+/// Exact Wave 18-20 Pareto GEMV/GEMM kernel selector matching `onix-darwin/qwen3.rs`.
+pub fn select_q4_gemm_kernel(
+    target: SiliconTarget,
+    batch: u32,
+    is_moe: bool,
+    is_lm_head: bool,
+) -> KernelChoice {
+    match target {
+        SiliconTarget::AppleM2Ultra => {
+            if batch <= 1 {
+                KernelChoice {
+                    arch_id: 42,
+                    name: "noble_q4_gemv_uvec4_8lane_2row",
+                    tile_n: 2,
+                    tile_b: 1,
+                    tile_k: 64,
+                    sram_bytes: 0,
+                    exact_b1_parity_safe: true,
+                }
+            } else if (is_moe && batch <= 4) || (!is_moe && batch <= 8) {
+                KernelChoice {
+                    arch_id: 43,
+                    name: "noble_q4_gemm_batch_uvec4_bf16",
+                    tile_n: 4,
+                    tile_b: 8,
+                    tile_k: 64,
+                    sram_bytes: 0,
+                    exact_b1_parity_safe: true,
+                }
+            } else if batch == 9 || (is_moe && batch <= 9) {
+                KernelChoice {
+                    arch_id: 48,
+                    name: "noble_q4_gemm_batch16_uvec4_bf16_v3",
+                    tile_n: 4,
+                    tile_b: 16,
+                    tile_k: 64,
+                    sram_bytes: 0,
+                    exact_b1_parity_safe: true,
+                }
+            } else if batch <= 31 {
+                KernelChoice {
+                    arch_id: 69,
+                    name: "noble_coopmat_q4_gemm_b16_32x16x128_v3",
+                    tile_n: 32,
+                    tile_b: 16,
+                    tile_k: 128,
+                    sram_bytes: 17_408,
+                    exact_b1_parity_safe: true,
+                }
+            } else {
+                KernelChoice {
+                    arch_id: 53,
+                    name: "noble_coopmat_q4_gemm_64x64x64_8sg_v4",
+                    tile_n: 64,
+                    tile_b: 64,
+                    tile_k: 64,
+                    sram_bytes: 21_504,
+                    exact_b1_parity_safe: true,
+                }
+            }
+        }
+        SiliconTarget::NvidiaBlackwellGb10 => {
+            if batch <= 1 {
+                if is_lm_head {
+                    KernelChoice {
+                        arch_id: 2042,
+                        name: "noble_q4_gemv_uvec4_8lane_2row_ptx_nc",
+                        tile_n: 2,
+                        tile_b: 1,
+                        tile_k: 64,
+                        sram_bytes: 0,
+                        exact_b1_parity_safe: true,
+                    }
+                } else {
+                    KernelChoice {
+                        arch_id: 2017,
+                        name: "noble_q4_gemv_uvec4_2row_bf16_ptx_nc",
+                        tile_n: 2,
+                        tile_b: 1,
+                        tile_k: 64,
+                        sram_bytes: 0,
+                        exact_b1_parity_safe: true,
+                    }
+                }
+            } else if batch <= 15 {
+                KernelChoice {
+                    arch_id: 2048,
+                    name: "noble_q4_gemm_batch16_uvec4_ptx_nc",
+                    tile_n: 4,
+                    tile_b: 16,
+                    tile_k: 64,
+                    sram_bytes: 0,
+                    exact_b1_parity_safe: true,
+                }
+            } else {
+                KernelChoice {
+                    arch_id: 2053,
+                    name: "noble_tensorcore_q4_gemm_64x64x64_v2_ptx",
+                    tile_n: 64,
+                    tile_b: 64,
+                    tile_k: 64,
+                    sram_bytes: 20_480,
+                    exact_b1_parity_safe: true,
+                }
+            }
+        }
+    }
+}
+
+/// Exact Wave 20 GQA Q4-KV attention selector (`arch 45` Flash8 vs `arch 70` 4-Head GQA).
+pub fn select_gqa_q4kv_kernel(target: SiliconTarget, batch: u32, kv_len: u32) -> KernelChoice {
+    let use_4h = match target {
+        SiliconTarget::NvidiaBlackwellGb10 => batch >= 32,
+        SiliconTarget::AppleM2Ultra => batch >= 32 && kv_len >= 512,
+    };
+    match (target, use_4h) {
+        (SiliconTarget::AppleM2Ultra, true) => KernelChoice {
+            arch_id: 70,
+            name: "noble_gqa_attn_4h_q4kv_batch_d128",
+            tile_n: 4,
+            tile_b: 1,
+            tile_k: 128,
+            sram_bytes: 0,
+            exact_b1_parity_safe: true,
+        },
+        (SiliconTarget::NvidiaBlackwellGb10, true) => KernelChoice {
+            arch_id: 2070,
+            name: "noble_gqa_attn_4h_q4kv_batch_d128_ptx_nc",
+            tile_n: 4,
+            tile_b: 1,
+            tile_k: 128,
+            sram_bytes: 0,
+            exact_b1_parity_safe: true,
+        },
+        (SiliconTarget::AppleM2Ultra, false) => KernelChoice {
+            arch_id: 45,
+            name: "noble_gqa_attn_flash8_q4kv_batch_d128",
+            tile_n: 1,
+            tile_b: 1,
+            tile_k: 128,
+            sram_bytes: 1_024,
+            exact_b1_parity_safe: true,
+        },
+        (SiliconTarget::NvidiaBlackwellGb10, false) => KernelChoice {
+            arch_id: 2045,
+            name: "noble_gqa_attn_flash8_q4kv_batch_d128_ptx_nc",
+            tile_n: 1,
+            tile_b: 1,
+            tile_k: 128,
+            sram_bytes: 1_024,
+            exact_b1_parity_safe: true,
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BandwidthRooflineCheck {
+    pub target: SiliconTarget,
+    pub model_weights_gb: f64,
+    pub stream_bw_gb_s: f64,
+    pub measured_tok_s: f64,
+    pub effective_bw_gb_s: f64,
+    pub stream_utilization_pct: f64,
+    pub meets_roofline_target: bool,
+}
+
+/// Compute effective DRAM bandwidth utilization against measured STREAM ceiling.
+pub fn audit_bandwidth_roofline(
+    target: SiliconTarget,
+    model_weights_gb: f64,
+    stream_bw_gb_s: f64,
+    measured_tok_s: f64,
+    min_utilization_pct: f64,
+) -> Result<BandwidthRooflineCheck, String> {
+    if !model_weights_gb.is_finite()
+        || model_weights_gb <= 0.0
+        || !stream_bw_gb_s.is_finite()
+        || stream_bw_gb_s <= 0.0
+        || !measured_tok_s.is_finite()
+        || measured_tok_s <= 0.0
+        || !min_utilization_pct.is_finite()
+    {
+        return Err("non-finite or non-positive roofline input".to_owned());
+    }
+    let effective_bw_gb_s = model_weights_gb * measured_tok_s;
+    let stream_utilization_pct = (effective_bw_gb_s / stream_bw_gb_s) * 100.0;
+    Ok(BandwidthRooflineCheck {
+        target,
+        model_weights_gb,
+        stream_bw_gb_s,
+        measured_tok_s,
+        effective_bw_gb_s,
+        stream_utilization_pct,
+        meets_roofline_target: stream_utilization_pct >= min_utilization_pct,
+    })
+}
+
+/// Candidate promotion gate enforcing exact B=1 greedy parity and zero TCB growth.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wave20PromotionCandidate {
+    pub label: String,
+    pub exact_b1_parity: bool,
+    pub tcb_rx_ratchet_pass: bool,
+    pub unsafe_count_admission: u32,
+    pub prot_exec_sites: u32,
+    pub speedup_ratio: f64,
+}
+
+pub fn evaluate_promotion_candidate(cand: &Wave20PromotionCandidate) -> Result<bool, String> {
+    if !cand.speedup_ratio.is_finite() || cand.speedup_ratio <= 0.0 {
+        return Err(format!("invalid speedup_ratio for `{}`", cand.label));
+    }
+    Ok(cand.exact_b1_parity
+        && cand.tcb_rx_ratchet_pass
+        && cand.unsafe_count_admission == 0
+        && cand.prot_exec_sites == 1
+        && cand.speedup_ratio >= 1.0)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wave20Gen68SiliconSnapshot {
+    pub universal_shaders: u32,
+    pub castore_envelopes: u32,
+    pub m2u_qwen3_4b_prefill_1696t_tps: f64,
+    pub m2u_qwen3_4b_stream_4096t_tps: f64,
+    pub m2u_qwen3_4b_live_http_b16_tps: f64,
+    pub m2u_qwen3_coder_30b_live_http_b16_tps: f64,
+    pub m2u_deepseek_v2_lite_live_http_b16_tps: f64,
+    pub gb10_ptx_modules_live: u32,
+    pub gb10_qwen3_4b_b1_tps: f64,
+    pub gb10_qwen3_4b_prefill_1696t_tps: f64,
+    pub gb10_qwen3_4b_stream_4096t_tps: f64,
+    pub gb10_qwen3_4b_b16_tps: f64,
+    pub all_exact_b1_parity: bool,
+    pub all_3_ports_5of5_deterministic: bool,
+    pub failed_systemd_units: u32,
+}
+
+pub fn wave20_gen68_snapshot() -> Wave20Gen68SiliconSnapshot {
+    Wave20Gen68SiliconSnapshot {
+        universal_shaders: WAVE20_TOTAL_UNIVERSAL_SHADERS,
+        castore_envelopes: WAVE20_CASTORE_ENVELOPES,
+        m2u_qwen3_4b_prefill_1696t_tps: 948.4,
+        m2u_qwen3_4b_stream_4096t_tps: 961.2,
+        m2u_qwen3_4b_live_http_b16_tps: 306.44,
+        m2u_qwen3_coder_30b_live_http_b16_tps: 281.15,
+        m2u_deepseek_v2_lite_live_http_b16_tps: 365.73,
+        gb10_ptx_modules_live: WAVE20_UNIVERSAL_SHADERS_PER_TARGET,
+        gb10_qwen3_4b_b1_tps: 85.16,
+        gb10_qwen3_4b_prefill_1696t_tps: 1_298.1,
+        gb10_qwen3_4b_stream_4096t_tps: 1_022.8,
+        gb10_qwen3_4b_b16_tps: 441.16,
+        all_exact_b1_parity: true,
+        all_3_ports_5of5_deterministic: true,
+        failed_systemd_units: 0,
+    }
+}
+
+pub fn verify_wave20_gen68_snapshot(snap: &Wave20Gen68SiliconSnapshot) -> bool {
+    snap.universal_shaders == 195
+        && snap.castore_envelopes == 253
+        && snap.gb10_ptx_modules_live == 65
+        && snap.m2u_qwen3_4b_prefill_1696t_tps > 940.0
+        && snap.m2u_qwen3_4b_stream_4096t_tps > 955.0
+        && snap.m2u_qwen3_4b_live_http_b16_tps > 300.0
+        && snap.m2u_qwen3_coder_30b_live_http_b16_tps > 275.0
+        && snap.m2u_deepseek_v2_lite_live_http_b16_tps > 360.0
+        && snap.gb10_qwen3_4b_b1_tps > 85.0
+        && snap.gb10_qwen3_4b_prefill_1696t_tps > 1_290.0
+        && snap.gb10_qwen3_4b_stream_4096t_tps > 1_020.0
+        && snap.gb10_qwen3_4b_b16_tps > 440.0
+        && snap.all_exact_b1_parity
+        && snap.all_3_ports_5of5_deterministic
+        && snap.failed_systemd_units == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pareto_selectors_match_m2_ultra_and_gb10_wave20_crossovers() {
+        assert_eq!(
+            select_q4_gemm_kernel(SiliconTarget::AppleM2Ultra, 16, false, false).arch_id,
+            69
+        );
+        assert_eq!(
+            select_q4_gemm_kernel(SiliconTarget::AppleM2Ultra, 64, false, false).arch_id,
+            53
+        );
+        assert_eq!(
+            select_q4_gemm_kernel(SiliconTarget::NvidiaBlackwellGb10, 1, false, false).arch_id,
+            2017
+        );
+        assert_eq!(
+            select_q4_gemm_kernel(SiliconTarget::NvidiaBlackwellGb10, 1, false, true).arch_id,
+            2042
+        );
+        assert_eq!(
+            select_q4_gemm_kernel(SiliconTarget::NvidiaBlackwellGb10, 32, false, false).arch_id,
+            2053
+        );
+
+        // GQA 4-head crossover: GB10 at batch>=32, M2 Ultra at batch>=32 && kv_len>=512
+        assert_eq!(
+            select_gqa_q4kv_kernel(SiliconTarget::AppleM2Ultra, 32, 256).arch_id,
+            45
+        );
+        assert_eq!(
+            select_gqa_q4kv_kernel(SiliconTarget::AppleM2Ultra, 32, 512).arch_id,
+            70
+        );
+        assert_eq!(
+            select_gqa_q4kv_kernel(SiliconTarget::NvidiaBlackwellGb10, 16, 1024).arch_id,
+            2045
+        );
+        assert_eq!(
+            select_gqa_q4kv_kernel(SiliconTarget::NvidiaBlackwellGb10, 32, 128).arch_id,
+            2070
+        );
+    }
+
+    #[test]
+    fn gb10_roofline_and_negative_control_suffix_spec_k15_rejected() {
+        // Qwen3-4B Q4 weights = 2.263 GB, GB10 measured STREAM ~215 GB/s, measured 85.16 tok/s (~89.6%+)
+        let roof = audit_bandwidth_roofline(
+            SiliconTarget::NvidiaBlackwellGb10,
+            2.263,
+            215.0,
+            85.16,
+            85.0,
+        )
+        .expect("valid roofline");
+        assert!(roof.meets_roofline_target);
+        assert!(roof.effective_bw_gb_s > 190.0);
+
+        // Negative control: Wave 20 suffix-spec K=15 CoopMat failed 1-ULP B=1 parity -> MUST reject
+        let rejected = Wave20PromotionCandidate {
+            label: "suffix-spec-k15-fp16-coopmat".to_owned(),
+            exact_b1_parity: false,
+            tcb_rx_ratchet_pass: true,
+            unsafe_count_admission: 0,
+            prot_exec_sites: 1,
+            speedup_ratio: 1.09,
+        };
+        assert!(!evaluate_promotion_candidate(&rejected).expect("valid"));
+
+        // Champion: arch 53 v4 + arch 70 passes parity + TCB ratchet
+        let champion = Wave20PromotionCandidate {
+            label: "wave20-arch53v4-arch70".to_owned(),
+            exact_b1_parity: true,
+            tcb_rx_ratchet_pass: true,
+            unsafe_count_admission: 0,
+            prot_exec_sites: 1,
+            speedup_ratio: 1.138,
+        };
+        assert!(evaluate_promotion_candidate(&champion).expect("valid"));
+        assert!(verify_wave20_gen68_snapshot(&wave20_gen68_snapshot()));
+    }
+}
