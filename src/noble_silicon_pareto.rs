@@ -50,7 +50,7 @@ pub const WAVE23_ONIX_CORE_COMMIT: &str = "3b4daf9b";
 pub const WAVE23_ONIXOS_GEN73_PATH: &str =
     "/nix/store/kajrm39hn2slmhz007zxfp4hxlvsash1-onixos-system-britton-mac-pro";
 pub const WAVE23_MANIFEST_BLAKE3: &str =
-    "e0cea2c70b9238b277b4a96091a8ab38e328a8b41610bb564d022f6163d6a73a";
+    "ce35006672cc603772a73e0559621d58417fd1a1a5126c6e093aa504ff971ad1";
 pub const WAVE23_UNIVERSAL_SHADERS_PER_TARGET: u32 = 81;
 pub const WAVE23_TOTAL_UNIVERSAL_SHADERS: u32 = 243;
 pub const WAVE23_CASTORE_ENVELOPES: u32 = 301;
