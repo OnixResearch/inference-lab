@@ -62,6 +62,31 @@ pub const WAVE23_RWKV7_13B_M2U_B64_TPS: f64 = 267.45;
 pub const WAVE23_RWKV7_13B_M2U_HTTP_B16_TPS: f64 = 108.19;
 pub const WAVE23_DEEPSEEK_V2_LITE_M2U_B32_TPS: f64 = 634.11;
 
+pub const WAVE24_NOBLE_LANG_COMMIT: &str = "86d3d1f10";
+pub const WAVE24_ONIX_DARWIN_COMMIT: &str = "0b778b1";
+pub const WAVE24_ONIX_CORE_COMMIT: &str = "a8bb72fb";
+pub const WAVE24_ONIXOS_GEN77_PATH: &str =
+    "/nix/store/3g0lq54vl5djq0srwjjnf1r9y45h1n6d-onixos-system-britton-mac-pro";
+pub const WAVE24_MANIFEST_BLAKE3: &str =
+    "f2fc37a6f189f6390fd9897e95dfe28fc7f60619aea8d9d21afaab5a69b59ae1";
+pub const WAVE24_UNIVERSAL_SHADERS_PER_TARGET: u32 = 81;
+pub const WAVE24_TOTAL_UNIVERSAL_SHADERS: u32 = 243;
+pub const WAVE24_CASTORE_ENVELOPES: u32 = 301;
+pub const WAVE24_QWEN3_4B_M2U_B8_TPS: f64 = 296.35;
+pub const WAVE24_QWEN3_4B_M2U_B16_TPS: f64 = 554.41;
+pub const WAVE24_QWEN3_4B_M2U_B32_TPS: f64 = 847.02;
+pub const WAVE24_QWEN3_4B_M2U_B64_TPS: f64 = 917.96;
+pub const WAVE24_QWEN3_4B_M2U_HTTP_B16_TPS: f64 = 398.75;
+pub const WAVE24_QWEN3_CODER_30B_M2U_HTTP_B16_TPS: f64 = 329.17;
+pub const WAVE24_DEEPSEEK_V2_LITE_M2U_B32_TPS: f64 = 690.66;
+pub const WAVE24_DEEPSEEK_V2_LITE_M2U_HTTP_B16_TPS: f64 = 404.26;
+pub const WAVE24_NEMOTRON_120B_M2U_HTTP_B16_TPS: f64 = 93.99;
+pub const WAVE24_RWKV7_13B_M2U_B16_TPS: f64 = 191.71;
+pub const WAVE24_RWKV7_13B_M2U_B32_TPS: f64 = 266.53;
+pub const WAVE24_RWKV7_13B_M2U_B64_TPS: f64 = 296.34;
+pub const WAVE24_RWKV7_13B_M2U_HTTP_B16_TPS: f64 = 139.61;
+pub const WAVE24_FLEET_5PORT_HTTP_B16_TPS: f64 = 1365.78;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiliconTarget {
     AppleM2Ultra,
@@ -444,5 +469,26 @@ mod tests {
         };
         assert!(evaluate_promotion_candidate(&champion).expect("valid"));
         assert!(verify_wave20_gen68_snapshot(&wave20_gen68_snapshot()));
+    }
+
+    #[test]
+    fn wave24_gen77_arch69_v7_and_5port_http_rising_tide() {
+        assert_eq!(WAVE24_UNIVERSAL_SHADERS_PER_TARGET, 81);
+        assert_eq!(WAVE24_TOTAL_UNIVERSAL_SHADERS, 243);
+        assert_eq!(WAVE24_CASTORE_ENVELOPES, 301);
+        assert_eq!(WAVE24_MANIFEST_BLAKE3.len(), 64);
+        assert!(WAVE24_QWEN3_4B_M2U_B16_TPS > 550.0);
+        assert!(WAVE24_QWEN3_4B_M2U_B32_TPS > 840.0);
+        assert!(WAVE24_QWEN3_4B_M2U_B64_TPS > 910.0);
+        assert!(WAVE24_RWKV7_13B_M2U_B64_TPS > WAVE23_RWKV7_13B_M2U_B64_TPS);
+        assert!(WAVE24_DEEPSEEK_V2_LITE_M2U_B32_TPS > WAVE23_DEEPSEEK_V2_LITE_M2U_B32_TPS);
+        assert!(WAVE24_NEMOTRON_120B_M2U_HTTP_B16_TPS > WAVE23_NEMOTRON_120B_M2U_HTTP_B16_TPS);
+        assert!(WAVE24_RWKV7_13B_M2U_HTTP_B16_TPS > WAVE23_RWKV7_13B_M2U_HTTP_B16_TPS);
+        let sum = WAVE24_QWEN3_4B_M2U_HTTP_B16_TPS
+            + WAVE24_QWEN3_CODER_30B_M2U_HTTP_B16_TPS
+            + WAVE24_DEEPSEEK_V2_LITE_M2U_HTTP_B16_TPS
+            + WAVE24_NEMOTRON_120B_M2U_HTTP_B16_TPS
+            + WAVE24_RWKV7_13B_M2U_HTTP_B16_TPS;
+        assert!((sum - WAVE24_FLEET_5PORT_HTTP_B16_TPS).abs() < 0.02);
     }
 }
