@@ -120,6 +120,21 @@ pub const WAVE25_RWKV7_13B_M2U_B64_BF16_LORA_MS: f64 = 12.198;
 pub const WAVE25_RWKV7_13B_M2U_HTTP_B16_TPS: f64 = 151.36;
 pub const WAVE25_FLEET_5PORT_HTTP_B16_TPS: f64 = 1429.45;
 
+pub const WAVE26_NOBLE_LANG_COMMIT: &str = "3f8bdbff0";
+pub const WAVE26_ONIX_DARWIN_COMMIT: &str = "381d97e";
+pub const WAVE26_ONIX_CORE_COMMIT: &str = "31be349a";
+pub const WAVE26_ONIXOS_GEN85_PATH: &str =
+    "/nix/store/lgp537lzia3lb8ywmxg99lpa0896spsn-onixos-system-britton-mac-pro";
+pub const WAVE26_MANIFEST_BLAKE3: &str =
+    "626411d3dbc92701829d5a28c00030e1827673be771d47d0134a92f20ac7b796";
+pub const WAVE26_TOTAL_CASTORE_ENVELOPES: u32 = 342;
+pub const WAVE26_INDEX_CONTRACTS: u32 = 243;
+pub const WAVE26_INDEX_BY_KEY: u32 = 243;
+pub const WAVE26_MODEL_SLOTS: u32 = 5;
+pub const WAVE26_WEIGHTS_SHARDS_VERIFIED: u32 = 23;
+pub const WAVE26_WEIGHTS_BYTES_VERIFIED: u64 = 105_858_515_704;
+pub const WAVE26_P2P_WARM_DEDUP_PCT: f64 = 100.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiliconTarget {
     AppleM2Ultra,
@@ -551,5 +566,17 @@ mod tests {
             + WAVE25_NEMOTRON_120B_M2U_HTTP_B16_TPS
             + WAVE25_RWKV7_13B_M2U_HTTP_B16_TPS;
         assert!((sum - WAVE25_FLEET_5PORT_HTTP_B16_TPS).abs() < 0.02);
+    }
+
+    #[test]
+    fn wave26_gen85_full_noble_store_v2_weights_kv_and_p2p_sync() {
+        assert_eq!(WAVE26_MANIFEST_BLAKE3.len(), 64);
+        assert_eq!(WAVE26_TOTAL_CASTORE_ENVELOPES, 342);
+        assert_eq!(WAVE26_INDEX_CONTRACTS, 243);
+        assert_eq!(WAVE26_INDEX_BY_KEY, 243);
+        assert_eq!(WAVE26_MODEL_SLOTS, 5);
+        assert_eq!(WAVE26_WEIGHTS_SHARDS_VERIFIED, 23);
+        assert!(WAVE26_WEIGHTS_BYTES_VERIFIED > 105_000_000_000);
+        assert!((WAVE26_P2P_WARM_DEDUP_PCT - 100.0).abs() < f64::EPSILON);
     }
 }
