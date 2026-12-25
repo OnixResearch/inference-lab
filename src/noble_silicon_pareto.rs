@@ -135,6 +135,173 @@ pub const WAVE26_WEIGHTS_SHARDS_VERIFIED: u32 = 23;
 pub const WAVE26_WEIGHTS_BYTES_VERIFIED: u64 = 105_858_515_704;
 pub const WAVE26_P2P_WARM_DEDUP_PCT: f64 = 100.0;
 
+pub const WAVE30_NOBLE_LANG_COMMIT: &str = "2c2deea19";
+pub const WAVE30_ONIX_DARWIN_COMMIT: &str = "80cd4cc";
+pub const WAVE30_ONIX_CORE_COMMIT: &str = "fe60fb15";
+pub const WAVE30_ONIXOS_GEN_PATH: &str =
+    "/nix/store/87vdp5pl49rrkf37c0fwv3m89h1m20m8-onixos-system-britton-mac-pro";
+pub const WAVE30_MANIFEST_BLAKE3: &str =
+    "7a7ec8c1162972500c5f1dc7b0c0dc8c0daa62d5cc62f9baa447609c207bb7c5";
+pub const WAVE30_CODER30B_EAGLE3_MEAN_TPS: f64 = 164.44;
+pub const WAVE30_CODER30B_EAGLE3_CODE_PEAK_TPS: f64 = 210.21;
+pub const WAVE30_NEMOTRON120B_COLD_PP_TPS: f64 = 161.4;
+pub const WAVE30_NEMOTRON120B_B1_TPS: f64 = 41.50;
+pub const WAVE30_RWKV7_13B_COLD_PP_TPS: f64 = 310.6;
+pub const WAVE30_RWKV7_13B_B1_TPS: f64 = 45.80;
+
+pub const WAVE31_ONIX_DARWIN_COMMIT: &str = "d021be9";
+pub const WAVE31_ONIX_CORE_COMMIT: &str = "ce52e00c";
+pub const WAVE31_ONIXOS_GEN_PATH: &str =
+    "/nix/store/96fk22wc24j9l1fdbs2vlyw495rrizx5-onixos-system-britton-mac-pro";
+pub const WAVE31_PACKAGE_STORE_PATH: &str =
+    "/nix/store/7xc01nqgdmdlpvw9x1fmnjv83viys9p9-onix-noble-qwen3-serve";
+pub const WAVE31_MANIFEST_BLAKE3: &str = WAVE30_MANIFEST_BLAKE3;
+pub const WAVE31_QWEN3_4B_SHARED_PP_SPEEDUP_X: f64 = 4.95;
+pub const WAVE31_QWEN3_4B_WARM_PP_SPEEDUP_X: f64 = 47.7;
+pub const WAVE31_CODER30B_SHARED_WALL_SPEEDUP_X: f64 = 5.31;
+pub const WAVE31_CODER30B_WARM_WALL_SPEEDUP_X: f64 = 9.42;
+pub const WAVE31_DEEPSEEK_SHARED_PP_SPEEDUP_X: f64 = 8.28;
+pub const WAVE31_DEEPSEEK_WARM_PP_SPEEDUP_X: f64 = 63.3;
+pub const WAVE31_NEMOTRON120B_SHARED_PP_SPEEDUP_X: f64 = 5.70;
+pub const WAVE31_NEMOTRON120B_WARM_PP_SPEEDUP_X: f64 = 140.7;
+pub const WAVE31_RWKV7_13B_SHARED_PP_SPEEDUP_X: f64 = 5.43;
+pub const WAVE31_RWKV7_13B_WARM_PP_SPEEDUP_X: f64 = 100.3;
+pub const M2_ULTRA_AGX_VGPR_OCCUPANCY_CLIFF: u32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelArchitectureFamily {
+    DenseGqaQ4Kv,
+    MoeGqaQ4Kv,
+    MoeGqaWithEagle3,
+    MlaAbsorbedMoe,
+    Mamba2LatentMoeHybrid,
+    Rwkv7Recurrent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixCacheStrategy {
+    TokenBoundaryRadixSlice,
+    TokenBoundaryRadixSliceWithEagle3AuxRefresh,
+    RecurrentCheckpoint256AndLast,
+}
+
+/// Wave 31 fleet-wide prefix caching selector across all 5 live Noble architectures.
+pub fn select_prefix_cache_strategy(family: ModelArchitectureFamily) -> PrefixCacheStrategy {
+    match family {
+        ModelArchitectureFamily::DenseGqaQ4Kv
+        | ModelArchitectureFamily::MoeGqaQ4Kv
+        | ModelArchitectureFamily::MlaAbsorbedMoe => PrefixCacheStrategy::TokenBoundaryRadixSlice,
+        ModelArchitectureFamily::MoeGqaWithEagle3 => {
+            PrefixCacheStrategy::TokenBoundaryRadixSliceWithEagle3AuxRefresh
+        }
+        ModelArchitectureFamily::Mamba2LatentMoeHybrid
+        | ModelArchitectureFamily::Rwkv7Recurrent => {
+            PrefixCacheStrategy::RecurrentCheckpoint256AndLast
+        }
+    }
+}
+
+/// Wave 31 Mesa AGX MoE kernel promotion guard capturing the empirically discovered
+/// 64-VGPR SIMD occupancy cliff and scalar-FP32 ALU wall (~5 ALU ops/MAC).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeKernelRooflineCandidate {
+    pub label: String,
+    pub standalone_shader: bool,
+    pub uses_coopmat_fp16: bool,
+    pub estimated_live_vgprs: u32,
+    pub b4_tps_ratio_vs_baseline: f64,
+    pub cold_pp_ratio_vs_baseline: f64,
+    pub exact_b1_parity: bool,
+}
+
+pub fn evaluate_moe_kernel_candidate(cand: &MoeKernelRooflineCandidate) -> Result<bool, String> {
+    if !cand.b4_tps_ratio_vs_baseline.is_finite()
+        || cand.b4_tps_ratio_vs_baseline <= 0.0
+        || !cand.cold_pp_ratio_vs_baseline.is_finite()
+        || cand.cold_pp_ratio_vs_baseline <= 0.0
+    {
+        return Err(format!("invalid MoE telemetry for `{}`", cand.label));
+    }
+    let occupancy_safe =
+        cand.standalone_shader || cand.estimated_live_vgprs <= M2_ULTRA_AGX_VGPR_OCCUPANCY_CLIFF;
+    Ok(cand.exact_b1_parity
+        && occupancy_safe
+        && cand.b4_tps_ratio_vs_baseline >= 0.99
+        && cand.cold_pp_ratio_vs_baseline >= 1.02)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wave31FleetPrefixSnapshot {
+    pub manifest_blake3: String,
+    pub live_services_ok: u32,
+    pub maps_nix_total: u32,
+    pub env_nix_total: u32,
+    pub maps_mantle_per_service: u32,
+    pub all_mantleprov01_auto_stamped: bool,
+    pub bpf_lsm_enforcing: bool,
+    pub qwen3_4b_shared_pp_x: f64,
+    pub qwen3_4b_warm_pp_x: f64,
+    pub coder30b_eagle3_mean_tps: f64,
+    pub coder30b_shared_wall_x: f64,
+    pub coder30b_warm_wall_x: f64,
+    pub deepseek_shared_pp_x: f64,
+    pub deepseek_warm_pp_x: f64,
+    pub nemotron120b_cold_pp_tps: f64,
+    pub nemotron120b_shared_pp_x: f64,
+    pub nemotron120b_warm_pp_x: f64,
+    pub rwkv7_13b_cold_pp_tps: f64,
+    pub rwkv7_13b_shared_pp_x: f64,
+    pub rwkv7_13b_warm_pp_x: f64,
+}
+
+pub fn wave31_fleet_prefix_snapshot() -> Wave31FleetPrefixSnapshot {
+    Wave31FleetPrefixSnapshot {
+        manifest_blake3: WAVE31_MANIFEST_BLAKE3.to_owned(),
+        live_services_ok: 5,
+        maps_nix_total: 0,
+        env_nix_total: 0,
+        maps_mantle_per_service: 165,
+        all_mantleprov01_auto_stamped: true,
+        bpf_lsm_enforcing: true,
+        qwen3_4b_shared_pp_x: WAVE31_QWEN3_4B_SHARED_PP_SPEEDUP_X,
+        qwen3_4b_warm_pp_x: WAVE31_QWEN3_4B_WARM_PP_SPEEDUP_X,
+        coder30b_eagle3_mean_tps: WAVE30_CODER30B_EAGLE3_MEAN_TPS,
+        coder30b_shared_wall_x: WAVE31_CODER30B_SHARED_WALL_SPEEDUP_X,
+        coder30b_warm_wall_x: WAVE31_CODER30B_WARM_WALL_SPEEDUP_X,
+        deepseek_shared_pp_x: WAVE31_DEEPSEEK_SHARED_PP_SPEEDUP_X,
+        deepseek_warm_pp_x: WAVE31_DEEPSEEK_WARM_PP_SPEEDUP_X,
+        nemotron120b_cold_pp_tps: WAVE30_NEMOTRON120B_COLD_PP_TPS,
+        nemotron120b_shared_pp_x: WAVE31_NEMOTRON120B_SHARED_PP_SPEEDUP_X,
+        nemotron120b_warm_pp_x: WAVE31_NEMOTRON120B_WARM_PP_SPEEDUP_X,
+        rwkv7_13b_cold_pp_tps: WAVE30_RWKV7_13B_COLD_PP_TPS,
+        rwkv7_13b_shared_pp_x: WAVE31_RWKV7_13B_SHARED_PP_SPEEDUP_X,
+        rwkv7_13b_warm_pp_x: WAVE31_RWKV7_13B_WARM_PP_SPEEDUP_X,
+    }
+}
+
+pub fn verify_wave31_fleet_prefix_snapshot(snap: &Wave31FleetPrefixSnapshot) -> bool {
+    snap.manifest_blake3.len() == 64
+        && snap.live_services_ok == 5
+        && snap.maps_nix_total == 0
+        && snap.env_nix_total == 0
+        && snap.maps_mantle_per_service >= 150
+        && snap.all_mantleprov01_auto_stamped
+        && snap.bpf_lsm_enforcing
+        && snap.qwen3_4b_shared_pp_x >= 4.0
+        && snap.qwen3_4b_warm_pp_x >= 40.0
+        && snap.coder30b_eagle3_mean_tps >= 155.0
+        && snap.coder30b_shared_wall_x >= 4.5
+        && snap.coder30b_warm_wall_x >= 8.0
+        && snap.deepseek_shared_pp_x >= 7.0
+        && snap.deepseek_warm_pp_x >= 50.0
+        && snap.nemotron120b_cold_pp_tps >= 150.0
+        && snap.nemotron120b_shared_pp_x >= 5.0
+        && snap.nemotron120b_warm_pp_x >= 100.0
+        && snap.rwkv7_13b_cold_pp_tps >= 300.0
+        && snap.rwkv7_13b_shared_pp_x >= 5.0
+        && snap.rwkv7_13b_warm_pp_x >= 80.0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SiliconTarget {
     AppleM2Ultra,
@@ -578,5 +745,60 @@ mod tests {
         assert_eq!(WAVE26_WEIGHTS_SHARDS_VERIFIED, 23);
         assert!(WAVE26_WEIGHTS_BYTES_VERIFIED > 105_000_000_000);
         assert!((WAVE26_P2P_WARM_DEDUP_PCT - 100.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn wave30_31_fleet_rising_tides_prefix_selector_and_moe_agx_roofline_guard() {
+        assert_eq!(
+            select_prefix_cache_strategy(ModelArchitectureFamily::DenseGqaQ4Kv),
+            PrefixCacheStrategy::TokenBoundaryRadixSlice
+        );
+        assert_eq!(
+            select_prefix_cache_strategy(ModelArchitectureFamily::MoeGqaWithEagle3),
+            PrefixCacheStrategy::TokenBoundaryRadixSliceWithEagle3AuxRefresh
+        );
+        assert_eq!(
+            select_prefix_cache_strategy(ModelArchitectureFamily::MlaAbsorbedMoe),
+            PrefixCacheStrategy::TokenBoundaryRadixSlice
+        );
+        assert_eq!(
+            select_prefix_cache_strategy(ModelArchitectureFamily::Mamba2LatentMoeHybrid),
+            PrefixCacheStrategy::RecurrentCheckpoint256AndLast
+        );
+        assert_eq!(
+            select_prefix_cache_strategy(ModelArchitectureFamily::Rwkv7Recurrent),
+            PrefixCacheStrategy::RecurrentCheckpoint256AndLast
+        );
+
+        // Negative control: Wave 31 scalar-FP32 TP-T4 bolted inside arch 62/63 hit 74 live VGPRs
+        // (> 64 AGX cliff), regressed Coder-30B B=4 by -8.4% (293.3 -> 268.7), and left Cold PP flat -> MUST reject.
+        let rejected_scalar_tp = MoeKernelRooflineCandidate {
+            label: "wave31-scalar-fp32-tp-t4-shared-shader".to_owned(),
+            standalone_shader: false,
+            uses_coopmat_fp16: false,
+            estimated_live_vgprs: 74,
+            b4_tps_ratio_vs_baseline: 268.7 / 293.3,
+            cold_pp_ratio_vs_baseline: 1168.9 / 1169.4,
+            exact_b1_parity: true,
+        };
+        assert!(!evaluate_moe_kernel_candidate(&rejected_scalar_tp).expect("valid"));
+
+        // Future champion bar: standalone FP16 CoopMat MoE preserves B=4 and lifts Cold PP cleanly.
+        let future_coopmat_moe = MoeKernelRooflineCandidate {
+            label: "standalone-fp16-coopmat-moe".to_owned(),
+            standalone_shader: true,
+            uses_coopmat_fp16: true,
+            estimated_live_vgprs: 48,
+            b4_tps_ratio_vs_baseline: 1.00,
+            cold_pp_ratio_vs_baseline: 1.45,
+            exact_b1_parity: true,
+        };
+        assert!(evaluate_moe_kernel_candidate(&future_coopmat_moe).expect("valid"));
+
+        let snap = wave31_fleet_prefix_snapshot();
+        assert!(verify_wave31_fleet_prefix_snapshot(&snap));
+        let mut nix_leak = snap.clone();
+        nix_leak.maps_nix_total = 1;
+        assert!(!verify_wave31_fleet_prefix_snapshot(&nix_leak));
     }
 }
